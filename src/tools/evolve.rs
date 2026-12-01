@@ -28,11 +28,22 @@ pub type RegisterHook = Box<dyn Fn(&str, std::path::PathBuf) + Send + Sync>;
 /// Runtime hook to hot-unregister a scripted tool at runtime.
 pub type UnregisterHook = Box<dyn Fn(&str) + Send + Sync>;
 
+/// File-stem-safe tool name: keep ASCII alphanumerics and underscores,
+/// drop everything else (the name becomes the Lua file name).
+fn sanitize_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
 /// Tool that manages Lua scripted tools at runtime: create, update
 /// (overwrite + hot-refresh), delete, and list.
 pub struct CreateLuaToolTool {
     /// Where scripted tools live (hot-loaded by the registry).
     pub tools_dir: std::path::PathBuf,
+    /// Harness dir — staging area + reports + audit log live under it.
+    /// Falls back to the XDG default when absent.
+    pub harness_dir: Option<std::path::PathBuf>,
     /// Runtime handle to hot-register tools without restart.
     pub register: RegisterHook,
     /// Runtime handle to hot-unregister tools without restart.
@@ -55,11 +66,12 @@ impl Tool for CreateLuaToolTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["create", "update", "delete", "list"],
-                    "description": "create (default): new tool; update: overwrite existing tool's code and hot-refresh it; delete: remove the tool; list: show existing tool names (no name/code needed)"
+                    "enum": ["create", "update", "delete", "list", "candidate", "promote", "rollback"],
+                    "description": "create/update: staged, verified, then promoted (see the verification note); candidate: stage + run the verification battery and report, without promoting; promote: re-run the battery on the newest staged candidate for this name and promote it if it passes; rollback: restore the previous version of a tool; delete: remove; list: names only"
                 },
                 "name": { "type": "string", "description": "Tool name (alphanumeric + underscore; becomes the Lua file name)" },
-                "code": { "type": "string", "description": "Full Lua source. Must return a function(args) -> result. Optional header comments: -- desc: ... and -- schema: {...}" }
+                "code": { "type": "string", "description": "Full Lua source. Must return a function(args) -> result. Header comments: -- desc: ..., -- schema: {...}, and at least two -- test: {\"args\": {...}, \"expect\": \"substring\"} lines that a mechanical battery will run before anything goes live" },
+                "force_unverified": { "type": "boolean", "description": "Escape hatch for tools whose behaviour cannot be asserted mechanically (side-effect probes). Skips the battery and writes the tool unverified; the audit log records it as unverified. Default false — prefer writing -- test: cases instead." }
             },
             "required": []
         })
@@ -104,6 +116,81 @@ impl Tool for CreateLuaToolTool {
         // Writes (create/update/delete) take the directory lock so
         // concurrent sigil instances never interleave "read old →
         // archive → write new" on the same tool.
+        let harness = self
+            .harness_dir
+            .clone()
+            .unwrap_or_else(crate::harness::default_harness_dir);
+
+        // ---- Automatic evolution chain (candidate → evaluate → promote → rollback).
+        //
+        // Round-3 showed the loop could promote an unsound tool straight into
+        // every future request. These actions put a mechanical battery between
+        // "the model wrote it" and "it is live": stage under
+        // <harness>/evolution/candidates, verify (schema + load + declared
+        // cases, each run twice), then promote with a versioned rollback point,
+        // an Evolution #NNNN report, and an audit line.
+        if matches!(action.as_str(), "candidate" | "promote" | "rollback") {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .map(sanitize_name)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("{action} requires a non-empty 'name'"))?;
+
+            if action == "rollback" {
+                return crate::harness::lock::with_dir_lock(&self.tools_dir, || {
+                    let out = crate::evolution::rollback(
+                        &harness,
+                        &self.tools_dir,
+                        &name,
+                        &*self.register,
+                    )?;
+                    Ok(ToolOutput { text: out })
+                });
+            }
+
+            if action == "promote" {
+                // Re-promote the newest staged candidate for this name: the
+                // battery runs again, so an old pass can never authorise it.
+                let staged = crate::evolution::newest_candidate(&harness, &name)?;
+                return crate::harness::lock::with_dir_lock(&self.tools_dir, || {
+                    let out = crate::evolution::promote(
+                        &harness,
+                        &self.tools_dir,
+                        &staged,
+                        &*self.register,
+                    )?;
+                    Ok(ToolOutput { text: out })
+                });
+            }
+
+            // action == "candidate": stage + evaluate + auto-promote on pass.
+            let code = args
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("candidate requires non-empty 'code'"))?;
+            let staged = crate::evolution::stage(&harness, &name, code)
+                .map_err(|e| anyhow::anyhow!("candidate rejected: {e}"))?;
+            let report = crate::evolution::evaluate(&staged);
+            if !report.passed() {
+                anyhow::bail!(
+                    "candidate {} ({}) failed the verification battery: {}. Nothing was promoted — fix the code or its -- test: cases and retry.",
+                    staged.id,
+                    staged.name,
+                    report.summary()
+                );
+            }
+            return crate::harness::lock::with_dir_lock(&self.tools_dir, || {
+                let out =
+                    crate::evolution::promote(&harness, &self.tools_dir, &staged, &*self.register)?;
+                Ok(ToolOutput {
+                    text: format!("{} [battery: {}]", out, report.summary()),
+                })
+            });
+        }
+
         crate::harness::lock::with_dir_lock(&self.tools_dir, || {
             let name = args
                 .get("name")
@@ -171,6 +258,34 @@ impl Tool for CreateLuaToolTool {
                             )
                         })?;
                     }
+                    // Automatic chain: unless the caller explicitly opts out,
+                    // a create/update goes candidate → evaluate → promote, so
+                    // an unverified or failing tool never reaches every future
+                    // request. `force_unverified` keeps the escape hatch for
+                    // tools whose behaviour cannot be asserted mechanically.
+                    let force = args
+                        .get("force_unverified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !force {
+                        let staged = crate::evolution::stage(&harness, &safe, code)?;
+                        let report = crate::evolution::evaluate(&staged);
+                        if !report.passed() {
+                            anyhow::bail!(
+                                "{action} rejected — verification battery failed: {}. Nothing was written. Add (or fix) at least two `-- test: {{\"args\": {{...}}, \"expect\": \"...\"}}` header lines; use force_unverified=true only for tools whose behaviour cannot be asserted.",
+                                report.summary()
+                            );
+                        }
+                        let out = crate::evolution::promote(
+                            &harness,
+                            &self.tools_dir,
+                            &staged,
+                            &*self.register,
+                        )?;
+                        return Ok(ToolOutput {
+                            text: format!("{out} [battery: {}]", report.summary()),
+                        });
+                    }
                     // Persist the tool so it survives restarts (registry also
                     // hot-registers it for this session).
                     std::fs::create_dir_all(&self.tools_dir)?;
@@ -185,6 +300,22 @@ impl Tool for CreateLuaToolTool {
                     }
                     std::fs::write(&path, code)?;
                     (self.register)(&safe, path.clone());
+                    // Audit the bypass: force_unverified is the only road
+                    // around the battery, so it MUST leave a trail — the tool
+                    // description promises exactly this. An unaudited write
+                    // path into the live toolset would make the audit log
+                    // lie by omission.
+                    crate::tools::evolve::record_refinement(
+                        &harness,
+                        &json!({
+                            "ts": crate::harness::versions::now_stamp(),
+                            "action": action,
+                            "asset": "tools",
+                            "name": safe,
+                            "unverified": true,
+                            "id": crate::tools::evolve::refinement_id(&action, code),
+                        }),
+                    );
                     let verb = if action == "update" {
                         "updated"
                     } else {
@@ -192,7 +323,7 @@ impl Tool for CreateLuaToolTool {
                     };
                     Ok(ToolOutput {
                         text: format!(
-                            "tool '{safe}' {verb} at {} and hot-registered. Callable by name from the next turn.",
+                            "tool '{safe}' {verb} at {} and hot-registered (unverified — no battery ran). Callable by name from the next turn.",
                             path.display()
                         ),
                     })
@@ -271,7 +402,7 @@ fn gated_reason(args: &Value) -> anyhow::Result<&str> {
 /// Append one refinement event to `harness_dir/refinements.jsonl`.
 /// Append-only (O_APPEND) so concurrent instances never interleave
 /// lines.
-fn record_refinement(harness_dir: &std::path::Path, event: &Value) {
+pub(crate) fn record_refinement(harness_dir: &std::path::Path, event: &Value) {
     use std::io::Write;
     let path = harness_dir.join("refinements.jsonl");
     if let Ok(mut f) = std::fs::OpenOptions::new()

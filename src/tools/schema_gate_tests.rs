@@ -28,7 +28,8 @@ fn fresh_dir(tag: &str) -> std::path::PathBuf {
 
 fn make_tool(dir: std::path::PathBuf) -> CreateLuaToolTool {
     CreateLuaToolTool {
-        tools_dir: dir,
+        tools_dir: dir.clone(),
+        harness_dir: Some(dir),
         register: Box::new(|_, _| {}),
         unregister: Box::new(|_| {}),
     }
@@ -112,6 +113,7 @@ async fn create_accepts_valid_schema_and_writes() {
     let out = tool
         .run(&json!({
             "name": "good",
+            "force_unverified": true,
             "code": concat!(
                 "-- schema: {\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}},\"required\":[\"x\"]}\n",
                 "return function(args) return args.x end\n"
@@ -133,6 +135,7 @@ async fn update_with_bad_schema_preserves_previous_version() {
     // Good v1.
     tool.run(&json!({
         "name": "keeper",
+        "force_unverified": true,
         "code": "return function() return 'v1' end"
     }))
     .await

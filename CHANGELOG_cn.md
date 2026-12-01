@@ -12,6 +12,59 @@ ACP 客户端、delegate 消息总线下线、plan DSL 冻结在非默认
 feature）。376 测试。
 
 
+### Phase 73 — 2026-12-01（自动进化链：候选 → 评估 → 晋级 → 回滚）
+Phase 72 堵上了 schema 的洞，本轮堵「流程」的洞：`create_lua_tool`
+原先一步完成写盘 + 热注册，「模型写了它」和「此后每个请求都带着它」
+是同一瞬间，唯一的闸只有 schema 头。现在工具必须走 staged 链路，
+`rollback` 也升为一级 action 而非侧门。
+
+- **新增 `evolution` 模块**：`stage`（写入
+  `<harness>/evolution/candidates/<NNNN>-<name>.lua`，id 用 `create_new`
+  分配，并发实例不会撞号）、`evaluate`（机械电池）、`promote`（对
+  **staged 文件**重跑电池，然后写 live、归档旧版、热注册、产出
+  `Evolution #NNNN` 报告与审计行）、`rollback`（恢复最近归档版本，并
+  归档被替换版本——回滚本身可回滚）、`newest_candidate`。
+- **电池是机械的，且 fail-closed**：schema 闸 → 在**全新** `LuaRuntime`
+  里加载（结果不依赖会话状态）→ 每条声明的用例跑**两次**（输出必须逐字节
+  一致，会漂移的工具不得晋级）且必须包含声明的 `expect` 子串。至少
+  **两条** `-- test:` 用例且 **args 必须互异**——单条或重复用例会让
+  常量 stub 蒙混过关。
+- **`create`/`update` 默认走链路**，不存在免检写 live 的路。
+  `force_unverified: true` 是唯一旁路（行为无法机械断言的探针工具用），
+  且**必须留审计**（`refinements.jsonl` 记 `unverified: true`）。
+- **`candidate` / `promote` / `rollback` 三个 action 挂在既有工具上**——
+  不新增工具 schema，因为每多一个工具都是永久的 prompt 税（同端点实测：
+  8 个工具 6,837 prompt tokens vs 4 个 4,998；完整对照见 claw workspace
+  wiki `wiki/raw/articles/research/pi-vs-sigil-full-comparison-20261201.md`）。
+- 测试：新增 26 条；`cargo test --offline --bin sigil` 实跑
+  **447 passed / 0 failed**（本文件早期条目经一层聚合包装计数，比 raw 高 1；
+  +26 的增量口径前后一致）。
+- **诚实边界**：电池只罩 `create_lua_tool` 这条路——`write_file`/`bash`/
+  Lua `host.write_file` 仍可把文件写进 tools 目录（已知 porous-sandbox
+  边界，见 AGENTS.md）。确定性检查是同一沙箱内双跑，`_G` 缓存型工具仍可能
+  「看起来确定」；模型自写测试的语义质量由 held-out Round-4 电池把关，
+  不靠这道闸。`rollback` 一次退一格（在最近两版间振荡）；更早版本走
+  `skill_rollback kind=tools`。
+
+### Phase 72 — 2026-12-01（schema 闸门：毒工具类问题关闭）
+2026-11-23 复审的第一条建议（「晋级前过 schema 闸」）落到两条写路径。
+此前 `-- schema:` 头只在加载期被 `sanitize_schema` 修复，恰好漏掉
+Round-3 s3 的死因：`pattern` 被 model 填成自然语言 prose，以及相邻的
+静默杀手（`type` 名写错、`required` 引用不存在的属性、空 `enum`）——
+任何一种都会让每个携带该工具的请求在端点 400，一个坏工具抹掉整轮。
+
+- **新 `tools/schema_check`**：带路径前缀错误的结构化校验——object 根
+  （或缺省，合法）、真实 JSON Schema 类型名、`properties` 必须是对象、
+  `required` ⊆ `properties`、`enum` 非空、`pattern` 可编译、`items` 与
+  `anyOf/oneOf/allOf` 递归、深度上限 12。
+- **`pattern` 两条规则**（均来自事故）：必须可编译，且**不得含字面空白**
+  （prose 本身是合法 regex，只查编译抓不住）。
+- **两条路径**：`create_lua_tool` 写盘前拒绝（错误回给模型，当轮可修，
+  且坏版本不覆盖好版本）；`LuaTool::new` 加载期拒绝（registry 记日志跳过，
+  绝不进入 LLM 请求）。
+- 测试 376 → 422（+46）。
+
+
 ### Phase 48 — 2026-08-10（外部调研落地：smolagents + OpenHands）
 四项调研机制落地：
 - **并行工具执行**（OpenHands ParallelToolExecutor）：模型一次返回

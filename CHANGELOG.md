@@ -13,7 +13,58 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
-### Phase 49 — 2026-12-01 (schema gate: the poisoning class is closed)
+### Phase 73 — 2026-12-01 (automatic evolution chain: candidate → evaluate → promote → rollback)
+Phase 72 closed the schema hole. This closes the *process* hole around it:
+`create_lua_tool` still wrote a file and hot-registered it in one step, so
+"the model wrote it" and "every future request advertises it" were the same
+instant, and the only gate was the schema header. Now a tool goes through a
+staged chain, and `rollback` is a first-class action instead of a side door.
+
+- **New `evolution` module**: `stage` (write under
+  `<harness>/evolution/candidates/<NNNN>-<name>.lua`, id allocated with
+  `create_new` so concurrent instances cannot collide), `evaluate` (mechanical
+  battery), `promote` (re-runs the battery on the *staged file*, then writes
+  live, archives the previous version, hot-registers, writes an
+  `Evolution #NNNN` report and an audit line), `rollback` (restores the newest
+  archived version and archives the one it replaced, so a wrong rollback is
+  itself reversible), `newest_candidate`.
+- **The battery is mechanical, and fail-closed**: schema gate → load in a
+  *fresh* `LuaRuntime` (so results never depend on session state) → every
+  declared case run **twice** (outputs must be byte-identical; a tool whose
+  output drifts is not promotable) and must contain the declared `expect`
+  substring. At least **two** `-- test:` cases are required — one case would
+  let a constant stub pass.
+- **`create`/`update` now route through the chain** by default, so there is no
+  unverified path to a live tool. `force_unverified: true` remains as the
+  documented escape hatch for tools whose behaviour cannot be asserted
+  (side-effect probes); it is the only way to bypass the battery, and it is
+  explicit in the request.
+- **`candidate` / `promote` / `rollback` actions** on the existing tool — no
+  new tool in the schema, because every extra tool is a permanent prompt tax
+  (measured on the same endpoint: 8 registered tools cost 6,837 prompt tokens
+  vs 4,998 with 4; full comparison in the claw workspace wiki,
+  `wiki/raw/articles/research/pi-vs-sigil-full-comparison-20261201.md`).
+- **Audit**: `refinements.jsonl` gains `action: promote` / `action: rollback`
+  events with the evolution id and case count; reports land in
+  `<harness>/evolution/reports/Evolution-NNNN.md` with the rollback command in
+  the header.
+- Tests: 26 new; raw `cargo test --offline --bin sigil` = **447 passed / 0
+  failed** (earlier entries in this file were counted through a wrapper that
+  reads one higher than raw — its 422 ≙ 421 raw; the +26 delta is
+  counter-consistent).
+- Live E2E on the 8017 endpoint: the model wrote `add_two` with two declared
+  cases → `Evolution 0001`, battery `schema=ok load=ok cases=2/2`, hot
+  registered, call returned `42`, report + audit on disk.
+- **Honest boundaries**: the battery guards the `create_lua_tool` road only —
+ `write_file`/`bash`/Lua `host.write_file` can still land files in the tools
+ dir (the known porous-sandbox boundary; AGENTS.md). The determinism check
+ runs each case twice in the *same* sandbox, so a tool that caches its answer
+ in `_G` can still appear deterministic; semantic quality of model-authored
+ tests is what the held-out Round-4 battery is for, not this gate. `rollback`
+ steps one version (ping-pong between the last two); arbitrary older
+ versions remain reachable through `skill_rollback kind=tools`.
+
+### Phase 72 — 2026-12-01 (schema gate: the poisoning class is closed)
 The 2026-11-23 review's first recommendation ("schema gate before promotion")
 landed on both write paths. `-- schema:` headers used to be repaired only at
 load time (`sanitize_schema`), which missed exactly what killed Round-3 s3: a

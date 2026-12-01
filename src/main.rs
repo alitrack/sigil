@@ -7,6 +7,7 @@ mod cron;
 #[cfg(unix)]
 mod daemon;
 mod doctor;
+mod evolution;
 mod goals;
 mod harness;
 mod hooks;

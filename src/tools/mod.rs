@@ -224,6 +224,7 @@ impl ToolRegistry {
             let q_rollback = queue.clone();
             registry.register(Arc::new(evolve::CreateLuaToolTool {
                 tools_dir: tools_dir.clone(),
+                harness_dir: Some(harness_dir.clone()),
                 register: Box::new(move |name: &str, path: std::path::PathBuf| {
                     if let Ok(mut q) = q_create.try_lock() {
                         q.push(HotOp::register(name, path));

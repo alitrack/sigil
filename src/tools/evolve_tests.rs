@@ -27,7 +27,8 @@ fn make_tool(dir: std::path::PathBuf) -> (CreateLuaToolTool, HotQueue) {
     let q2 = queue.clone();
     (
         CreateLuaToolTool {
-            tools_dir: dir,
+            tools_dir: dir.clone(),
+            harness_dir: Some(dir),
             register: Box::new(move |name: &str, path: std::path::PathBuf| {
                 if let Ok(mut q) = q.try_lock() {
                     q.push(crate::tools::HotOp::register(name, path));
@@ -51,6 +52,7 @@ async fn creates_lua_tool_and_hot_registers() {
     let out = tool
         .run(&json!({
             "name": "hello_tool",
+            "force_unverified": true,
             "code": "return function(args) return 'hello ' .. (args.who or 'world') end"
         }))
         .await
@@ -77,6 +79,7 @@ async fn sanitizes_unsafe_tool_names() {
     let out = tool
         .run(&json!({
             "name": "../../evil!name",
+            "force_unverified": true,
             "code": "return function() return 1 end"
         }))
         .await
@@ -99,6 +102,7 @@ async fn lists_scripted_tools() {
     // Create one, then list shows it.
     tool.run(&json!({
         "name": "alpha",
+        "force_unverified": true,
         "code": "return function() return 'a' end"
     }))
     .await
@@ -117,6 +121,7 @@ async fn updates_existing_tool() {
     // Create.
     tool.run(&json!({
         "name": "greeter",
+        "force_unverified": true,
         "code": "return function() return 'v1' end"
     }))
     .await
@@ -128,6 +133,7 @@ async fn updates_existing_tool() {
         .run(&json!({
             "action": "update",
             "name": "greeter",
+            "force_unverified": true,
             "code": "return function() return 'v2' end"
         }))
         .await
@@ -151,6 +157,7 @@ async fn deletes_existing_tool() {
     // Create.
     tool.run(&json!({
         "name": "doomed",
+        "force_unverified": true,
         "code": "return function() return 1 end"
     }))
     .await

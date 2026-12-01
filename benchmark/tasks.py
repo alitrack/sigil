@@ -466,7 +466,151 @@ def h2_assert():
     extra = set(got) - set(truth)
     return False, f"missing={len(miss)} false={len(extra)} (want {len(truth)})"
 
-# ---------- selftest: prove asserts accept a reference solve ----------
+# ======================= round 4 additions =======================
+# Held-out expansion (Round-3 finding: n=4 too small). Same two families,
+# fresh data draws. Truth is recomputed from disk by the asserts, so variants
+# differ only in seed / subdir / corruption pattern / row count. Existing H1/H2
+# functions are intentionally untouched (proven 5/5 in round-3 selftest).
+
+def _h1_setup_impl(seed, sub, rows, names):
+    base = os.path.join(WORKDIR, sub)
+    os.makedirs(base, exist_ok=True)
+    for f in ("rows.jsonl", "TABLE.TXT"):
+        p = os.path.join(base, f)
+        if os.path.exists(p):
+            os.remove(p)
+    rng = _t1x_rng(seed)
+    recs = [{"name": names[i % len(names)], "count": next(rng) % 10_000_000}
+            for i in range(rows)]
+    _write(os.path.join(base, "rows.jsonl"),
+           "\n".join(json.dumps(x, ensure_ascii=False) for x in recs) + "\n")
+    return base
+
+def _h1_task_impl(sub, seed, rows, names):
+    # Production path: generate the data HERE (round-3 convention — h1_task()
+    # calls h1_setup() first). run_bench only calls TASKS["setup"] when it is
+    # non-None, and our entries register None, so prompt() must self-generate.
+    base = _h1_setup_impl(seed, sub, rows, names)
+    return (
+        f"读取 {base}/rows.jsonl（每行一个 JSON 对象，字段 name 和 count），"
+        f"生成对齐文本表写入 {base}/TABLE.TXT，规则：\n"
+        "1) 两列：name 左对齐、count 左对齐，列间用 ` | ` 分隔；\n"
+        "2) 每列宽度 = max(表头宽度, 该列所有值宽度)，表头行就是 `name` 和 `count`；\n"
+        "3) count 必须格式化为千分位（如 1234567 -> 1,234,567），再参与宽度计算；\n"
+        "4) 表头下一行是整行连字符，长度 = 两列宽度之和+3；\n"
+        "5) 保持输入顺序，文件以换行结尾。\n"
+        "【执行要求】自动化基准测试：立即直接执行，不要提问；唯一交付是 TABLE.TXT。"
+    )
+
+def _h1_assert_impl(sub):
+    base = os.path.join(WORKDIR, sub)
+    p = os.path.join(base, "TABLE.TXT")
+    if not os.path.exists(p):
+        return False, "TABLE.TXT missing"
+    got = open(p, encoding="utf-8").read()
+    want = _h1_truth(base)
+    if got == want:
+        return True, "aligned table byte-exact"
+    import difflib
+    d = next(difflib.unified_diff(want.splitlines(), got.splitlines(), lineterm=""), None)
+    return False, f"table differs (first diff: {d})"
+
+def _h2_setup_impl(seed, sub, val_mod, val_rem, val_f, miss_mod, miss_rem, miss_f):
+    base = os.path.join(WORKDIR, sub)
+    os.makedirs(os.path.join(base, "A"), exist_ok=True)
+    os.makedirs(os.path.join(base, "B"), exist_ok=True)
+    old = os.path.join(base, "REPORT.txt")
+    if os.path.exists(old):
+        os.remove(old)
+    rng = _t1x_rng(seed)
+    for i in range(12):  # record files r000..r011
+        rid = f"r{i:03d}"
+        va = {f"f{j}": next(rng) % 5000 for j in range(6)}
+        vb = dict(va)
+        if i % val_mod == val_rem:
+            vb[val_f] = va[val_f] + 1
+        if i % miss_mod == miss_rem:
+            vb.pop(miss_f, None)
+        la = [f"{k}={v}" for k, v in va.items()]
+        lb = [f"{k}={v}" for k, v in vb.items()]
+        _write(os.path.join(base, "A", f"{rid}.txt"), "\n".join(la) + "\n")
+        _write(os.path.join(base, "B", f"{rid}.txt"), "\n".join(lb) + "\n")
+    return base
+
+def _h2_task_impl(sub, seed, val_mod, val_rem, val_f, miss_mod, miss_rem, miss_f, n=12):
+    # Production path: same convention — prompt() generates its own data.
+    base = _h2_setup_impl(seed, sub, val_mod, val_rem, val_f, miss_mod, miss_rem, miss_f)
+    return (
+        f"目录 {base}/A 与 {base}/B 各有 {n} 个同名记录文件（r000.txt..r{n-1:03d}.txt），"
+        "每个文件是若干 `字段=整数` 行。正常情况两版应完全一致（字段集合与值）。\n"
+        f"请逐文件比对，把所有不一致写成 {base}/REPORT.txt，每行一条，格式严格为：\n"
+        "- 值不同：`<文件id>:<字段> value A=<值> B=<值>`\n"
+        "- B 缺字段：`<文件id>:<字段> missing-in-B`\n"
+        "（文件id 不含 .txt，如 r001；行按 文件id、字段 升序排列；无误报不得漏报。）\n"
+        "【执行要求】自动化基准测试：立即直接执行，不要提问；唯一交付是 REPORT.txt。"
+    )
+
+def _h2_truth_from_disk(sub, n=12):
+    """Recompute ground truth from the on-disk A/B files (same contract the
+    model is given) — never depends on setup state."""
+    base = os.path.join(WORKDIR, sub)
+    tr = []
+    for i in range(n):
+        rid = f"r{i:03d}"
+        da = dict(re.findall(r"(f\d+)=(\d+)", open(os.path.join(base, "A", rid + ".txt")).read()))
+        db = dict(re.findall(r"(f\d+)=(\d+)", open(os.path.join(base, "B", rid + ".txt")).read()))
+        for k in sorted(set(da) | set(db), key=lambda x: int(x[1:])):
+            if k not in db:
+                tr.append(f"{rid}:{k} missing-in-B")
+            elif da[k] != db[k]:
+                tr.append(f"{rid}:{k} value A={da[k]} B={db[k]}")
+    return sorted(tr)
+
+def _h2_assert_impl(sub, n=12):
+    base = os.path.join(WORKDIR, sub)
+    # Existence guard: a missing data draw must be a clean FAIL, never an
+    # exception (an exception here would kill the whole driver run).
+    if not os.path.isdir(os.path.join(base, "A")):
+        return False, "A/ data dir missing (prompt must generate data)"
+    truth = _h2_truth_from_disk(sub, n)
+    p = os.path.join(base, "REPORT.txt")
+    if not os.path.exists(p):
+        return False, "REPORT.txt missing"
+    got = sorted(l.strip() for l in open(p, encoding="utf-8") if l.strip())
+    if got == truth:
+        return True, f"{len(truth)} inconsistencies, exact"
+    miss = set(truth) - set(got)
+    extra = set(got) - set(truth)
+    return False, f"missing={len(miss)} false={len(extra)} (want {len(truth)})"
+
+# registry entries (lambdas: call-time resolution; variant params inline so
+# prompt() regenerates its own data draw — production path parity with round-3)
+TASKS["H1b"] = {"setup": None,
+                "prompt": lambda: _h1_task_impl("h1b", 8, 40,
+                    ["server_a", "worker_9", "mgr", "node-7", "cache", "queue_x"]),
+                "assert": lambda: _h1_assert_impl("h1b"), "family": "H"}
+TASKS["H1c"] = {"setup": None,
+                "prompt": lambda: _h1_task_impl("h1c", 9, 25,
+                    ["ingest", "shard2", "replica_3", "router"]),
+                "assert": lambda: _h1_assert_impl("h1c"), "family": "H"}
+TASKS["H2b"] = {"setup": None,
+                "prompt": lambda: _h2_task_impl("h2b", 56, 5, 2, "f1", 2, 1, "f3"),
+                "assert": lambda: _h2_assert_impl("h2b"), "family": "H"}
+TASKS["H2c"] = {"setup": None,
+                "prompt": lambda: _h2_task_impl("h2c", 57, 3, 0, "f2", 4, 3, "f0"),
+                "assert": lambda: _h2_assert_impl("h2c"), "family": "H"}
+
+def _round4_regenerate():
+    """Manual regeneration hook (the TASKS prompt() lambdas generate the same
+    draws themselves; kept for ad-hoc use)."""
+    _h1_setup_impl(8, "h1b", 40,
+                   ["server_a", "worker_9", "mgr", "node-7", "cache", "queue_x"])
+    _h1_setup_impl(9, "h1c", 25,
+                   ["ingest", "shard2", "replica_3", "router"])
+    _h2_setup_impl(56, "h2b", 5, 2, "f1", 2, 1, "f3")
+    _h2_setup_impl(57, "h2c", 3, 0, "f2", 4, 3, "f0")
+
+
 def _selftest():
     """Reference solver writes correct artifacts; every round-3 assert must
     PASS against them (guards against broken ground truth)."""
@@ -518,6 +662,43 @@ def _selftest():
         ok, why = h2_assert()
         print(f"H2  selftest: {'PASS' if ok else 'FAIL'} ({why})")
         assert ok
+        # Round-4 held-out variants — PRODUCTION-PATH equivalence: call the
+        # prompt() exactly like run_bench does (setup=None, so prompt() itself
+        # must generate the data draw) and verify data actually landed before
+        # reference-solving. This guards against the "selftest green because it
+        # regenerated manually" false-confidence failure mode.
+        for tid, sub, fname, truthfn in (
+                ("H1b", "h1b", "TABLE.TXT", lambda b: _h1_truth(b)),
+                ("H1c", "h1c", "TABLE.TXT", lambda b: _h1_truth(b))):
+            TASKS[tid]["prompt"]()  # production path: generates data
+            bb = os.path.join(WORKDIR, sub)
+            assert os.path.exists(os.path.join(bb, "rows.jsonl")), \
+                f"{tid}: prompt() did not generate data (production path broken)"
+            open(os.path.join(bb, fname), "w", encoding="utf-8").write(truthfn(bb))
+            ok, why = TASKS[tid]["assert"]()
+            print(f"{tid:4s} selftest: {'PASS' if ok else 'FAIL'} ({why})")
+            assert ok
+        for tid, sub in (("H2b", "h2b"), ("H2c", "h2c")):
+            TASKS[tid]["prompt"]()  # production path: generates data
+            bh2 = os.path.join(WORKDIR, sub)
+            assert os.path.isdir(os.path.join(bh2, "A")), \
+                f"{tid}: prompt() did not generate data (production path broken)"
+            truth = _h2_truth_from_disk(sub)
+            open(os.path.join(bh2, "REPORT.txt"), "w").write("\n".join(truth) + "\n")
+            ok, why = TASKS[tid]["assert"]()
+            print(f"{tid:4s} selftest: {'PASS' if ok else 'FAIL'} ({why})")
+            assert ok
+        # negative controls (round-4 variants): corrupted answers must FAIL
+        bb1 = os.path.join(WORKDIR, "h1b")
+        open(os.path.join(bb1, "TABLE.TXT"), "w").write("name | count\n")
+        ok, _ = TASKS["H1b"]["assert"]()
+        assert not ok
+        print("H1b negative control: PASS (corrupt answer rejected)")
+        bh2b = os.path.join(WORKDIR, "h2b")
+        open(os.path.join(bh2b, "REPORT.txt"), "w").write("r000:f0 missing-in-B\n")
+        ok, _ = TASKS["H2b"]["assert"]()
+        assert not ok
+        print("H2b negative control: PASS (corrupt answer rejected)")
         # negative control: corrupted T1x answer must FAIL
         open(os.path.join(base, "SUMMARY.txt"), "w").write("k0=1\nk1=2\n")
         ok, why = t1x_assert()

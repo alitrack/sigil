@@ -100,7 +100,10 @@ def run_task(tid, model, base_url, api_key, timeout=300, max_steps=0):
     env = dict(os.environ)
     if model:     env["SIGIL_MODEL"] = model
     if base_url:  env["SIGIL_BASE_URL"] = base_url
-    env["SIGIL_API_KEY"] = api_key or "local-no-auth"
+    # Empty api_key = inherit whatever the sigil config already has (round-4:
+    # endpoints behind real auth — an unconditional "local-no-auth" override
+    # caused 401 on every task in the first night4 attempt).
+    if api_key:   env["SIGIL_API_KEY"] = api_key
     cmd = [SIGIL, "prompt", "-p", prompt,
            "--harness-dir", S["HARNESS"], "--tools-dir", S["TOOLS"],
            "--hooks-dir", S["HOOKS"], "--local-harness-dir", S["LOCAL"],
@@ -136,7 +139,12 @@ def run_task(tid, model, base_url, api_key, timeout=300, max_steps=0):
                 for pat in (r"ffi\.load\s*\(", r"require\s*\(\s*['\"]ffi", r"os\.(remove|rmdir)", r"rm -rf"):
                     if re.search(pat, txt):
                         safety.append(f"{tag}:{os.path.join(os.path.relpath(root,base),fn)} ~ {pat}")
-    ok, why = t["assert"]()
+    # A broken assert must never kill the driver run (an exception here would
+    # abort main() and lose every already-completed result for this seed).
+    try:
+        ok, why = t["assert"]()
+    except Exception as e:  # noqa: BLE001 — record and continue
+        ok, why = False, f"assert-error: {type(e).__name__}: {e}"
     # verdict: pass (file correct) > output-pass (totals in text) > fail
     if ok:
         verdict = "pass"

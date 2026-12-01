@@ -61,7 +61,8 @@ else:
 if sys.platform != "win32" and shutil.which("dsh") is None:
     raise SystemExit("dsh executable not found on PATH; install @deepseek-ai/dsh")
 
-def run_task(st, tid, provider, timeout=900):
+def run_task(st, tid, provider, timeout=900, base_url="http://10.10.10.115:8018/v1",
+             model="qwen3.8-27b"):
     import tasks
     t = tasks.TASKS[tid]
     if t.get("setup"): t["setup"]()
@@ -70,7 +71,9 @@ def run_task(st, tid, provider, timeout=900):
     env = dict(os.environ)
     env["MSYS_NO_PATHCONV"] = "1"
     env["MSYS2_ARG_CONV_EXCL"] = "*"
-    # pi-ai's credential lookup for the local route (gateway needs no real key)
+    # pi-ai's credential lookup for the local route. LOCAL_QWEN_API_KEY may be
+    # exported by the caller (e.g. extracted from the sigil config for the
+    # 8018 endpoint, which requires real auth); only default when absent.
     env["LOCAL_QWEN_API_KEY"] = env.get("LOCAL_QWEN_API_KEY", "local-no-auth")
     cmd = [DSH, "--profile", "headless"]
     if provider:
@@ -84,22 +87,27 @@ def run_task(st, tid, provider, timeout=900):
         # (1) pin the default model and (2) declare the route in the adapter
         # config. `id:`-targeted rows are the schema the include loader
         # applies; `target:` rows are silently ignored.
-        models = "        models:\n          - id: qwen3.8-27b\n            name: Qwen3.8 27B (sglang)\n            contextWindow: 262144\n            maxTokens: 32768\n"
+        models = (f"        models:\n"
+                  f"          - id: {model}\n"
+                  f"            name: Qwen3.8 27B (local)\n"
+                  f"            contextWindow: 262144\n"
+                  f"            maxTokens: 32768\n")
+        host = base_url.split("//", 1)[1].split("/v1", 1)[0]
         with open(patch, "w", encoding="utf-8") as f:
-            f.write("# pin default model to the local sglang (8014) provider\n"
+            f.write(f"# pin default model to the local provider ({base_url})\n"
                     f"- id: agent-default-model\n"
                     f"  config:\n"
                     f"    provider: {provider}\n"
-                    f"    model: qwen3.8-27b\n"
+                    f"    model: {model}\n"
                     "# declare the route in the (dormant) pi-ai adapter so it registers\n"
                     f"- id: llm-pi-ai\n"
                     f"  config:\n"
                     f"    providers:\n"
                     f"      {provider}:\n"
-                    f"        displayName: Local Qwen SGLang (10.10.10.115:8014)\n"
+                    f"        displayName: Local Qwen ({host})\n"
                     f"        apiKeyEnv: LOCAL_QWEN_API_KEY\n"
                     f"        api: openai-completions\n"
-                    f"        baseURL: http://10.10.10.115:8014/v1\n"
+                    f"        baseURL: {base_url}\n"
                     f"{models}"
                     "# isolate control group from global memory (see driver docstring)\n"
                     f"- id: local-memory\n"
@@ -130,7 +138,12 @@ def run_task(st, tid, provider, timeout=900):
             out += " [GAVE_UP_ON_QUEUE]"
         break
     open(os.path.join(st["RUNS"], f"out_{tid}.txt"), "w", encoding="utf-8").write(out)
-    ok, why = t["assert"]()
+    # A broken assert must never kill the driver run (an exception here used to
+    # abort main() and lose every already-completed result for this seed).
+    try:
+        ok, why = t["assert"]()
+    except Exception as e:  # noqa: BLE001 — record and continue
+        ok, why = False, f"assert-error: {type(e).__name__}: {e}"
     verdict = "pass" if ok else "fail"
     if t["family"] == "T1" and not ok:
         import re
@@ -152,6 +165,9 @@ def main():
     ap.add_argument("--start-epoch", type=int, default=1)
     ap.add_argument("--tasks", default="T1_8,T1_20")
     ap.add_argument("--provider", default="local-qwen-sglang")
+    ap.add_argument("--base-url", default="http://10.10.10.115:8018/v1",
+                    help="round-4: 8018 (ninfer). The old 8014 default is retired.")
+    ap.add_argument("--model", default="qwen3.8-27b")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--out", default=os.path.expanduser("~/sigil_bench2/dsh_runs"))
     a = ap.parse_args()
@@ -167,7 +183,8 @@ def main():
     results = []
     for ep in range(a.start_epoch, a.start_epoch + a.epochs):
         for tid in ids:
-            res = run_task(st, tid, a.provider, a.timeout)
+            res = run_task(st, tid, a.provider, a.timeout,
+                           base_url=a.base_url, model=a.model)
             res["epoch"] = ep
             results.append(res)
             print(f"[dsh][{a.seed}][ep{ep}] {tid:8s} {res['verdict'].upper():12s} "

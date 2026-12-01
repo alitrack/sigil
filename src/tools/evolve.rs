@@ -46,7 +46,7 @@ impl Tool for CreateLuaToolTool {
     }
 
     fn description(&self) -> &str {
-        "Manage Lua scripted tools: create (default), update (overwrite an existing tool's code), delete (remove a tool), or list (show existing tool names). Write Lua code (with optional -- desc: and -- schema: header comments); sigil saves it to the tools dir and makes it callable by name from the next turn on. Use when a task needs a repeatable operation that the built-in tools don't cover, or to iterate on an existing scripted tool. Your Lua code has a global `host` table with safe helpers: host.read_file(path), host.write_file(path, content), host.env(key), host.list_dir(dir), host.cwd(), host.json_encode(value), host.json_decode(text), host.date(format). FFI is available (require('ffi')) for calling system C libraries. Sandbox: the io/os standard libraries are NOT exposed (use host helpers for file/env/date), and require() only loads built-in modules (ffi, string, table, math, bit, jit, coroutine) — anything else errors."
+        "Manage Lua scripted tools: create (default), update (overwrite an existing tool's code), delete (remove a tool), or list (show existing tool names). Write Lua code (with optional -- desc: and -- schema: header comments); sigil saves it to the tools dir and makes it callable by name from the next turn on. Use when a task needs a repeatable operation that the built-in tools don't cover, or to iterate on an existing scripted tool. Your Lua code has a global `host` table with safe helpers: host.read_file(path), host.write_file(path, content), host.env(key), host.list_dir(dir), host.cwd(), host.json_encode(value), host.json_decode(text), host.date(format). FFI is available (require('ffi')) for calling system C libraries. Sandbox: the io/os standard libraries are NOT exposed (use host helpers for file/env/date), and require() only loads built-in modules (ffi, string, table, math, bit, jit, coroutine) — anything else errors. The optional -- schema: comment is validated before the tool is registered: the root must be an object, `type` values must be real JSON Schema types (string/number/integer/boolean/object/array/null), every `required` entry must exist in `properties`, `enum` must be non-empty, and `pattern` must be a compileable regex with no literal whitespace (use \\s). An invalid schema is rejected with an explanation and nothing is written."
     }
 
     fn parameters(&self) -> Value {
@@ -153,6 +153,24 @@ impl Tool for CreateLuaToolTool {
                         .and_then(Value::as_str)
                         .filter(|c| !c.is_empty())
                         .ok_or_else(|| anyhow::anyhow!("{} requires non-empty 'code'", action))?;
+                    // Schema gate (Round-3 poison-tool fix): validate the
+                    // `-- schema:` header BEFORE anything is written. A
+                    // schema that survives sanitize but is still unsound
+                    // (bad type names, `required` naming a missing key,
+                    // prose in `pattern`) makes every later request that
+                    // advertises the tool fail at the endpoint, which
+                    // poisons the rest of the run. Refusing it here (a)
+                    // hands the model an actionable error it can fix next
+                    // turn, and (b) never clobbers a good previous version.
+                    if let Some(schema) = crate::tools::schema_check::extract_schema_from_code(code)
+                        .map_err(anyhow::Error::msg)?
+                    {
+                        crate::tools::schema_check::validate(&schema).map_err(|e| {
+                            anyhow::anyhow!(
+                                "-- schema rejected: {e}. Nothing was written — fix the header and retry."
+                            )
+                        })?;
+                    }
                     // Persist the tool so it survives restarts (registry also
                     // hot-registers it for this session).
                     std::fs::create_dir_all(&self.tools_dir)?;

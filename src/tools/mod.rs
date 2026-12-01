@@ -24,10 +24,15 @@ pub mod mcp;
 pub mod memory;
 #[cfg(feature = "plan")]
 pub mod plan_pool;
+pub mod schema_check;
 pub mod scripted;
 pub mod subagent;
 pub mod versions;
 
+#[cfg(test)]
+mod schema_check_tests;
+#[cfg(test)]
+mod schema_gate_tests;
 #[cfg(test)]
 mod scripted_tests;
 

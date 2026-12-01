@@ -13,6 +13,37 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 49 — 2026-12-01 (schema gate: the poisoning class is closed)
+The 2026-11-23 review's first recommendation ("schema gate before promotion")
+landed on both write paths. `-- schema:` headers used to be repaired only at
+load time (`sanitize_schema`), which missed exactly what killed Round-3 s3: a
+model filling `pattern` with prose, plus the neighbouring silent killers (bad
+`type` names, `required` naming a property that does not exist, empty `enum`).
+Any of those makes every request that advertises the tool fail at the
+endpoint, so one bad tool erased the rest of the run.
+
+- **New `tools/schema_check`**: structural validation with path-prefixed
+  errors — object root (or absent, which is legal), real JSON Schema type
+  names, `properties` as objects, `required` ⊆ `properties`, non-empty
+  `enum`, `pattern` compiles, `items` and `anyOf`/`oneOf`/`allOf` branches
+  recursed, depth cap 12.
+- **Two rules for `pattern`**, both from the incident: it must compile
+  (catches broken regexes) and it may not contain literal whitespace (a real
+  constraint never needs a literal space — `\s` exists — while prose always
+  has one; compilation alone cannot catch prose because "the name of the
+  tool" is a valid regex that simply never matches). The whitespace rule is
+  a heuristic, stated as such in the code.
+- **`create_lua_tool`** validates the header *before* anything is written:
+  the model gets an actionable error and can fix it next turn, and a good
+  previous version is never clobbered by a bad `update`.
+- **`LuaTool::new`** validates after sanitize and refuses the file; the
+  registry logs the reason and skips it, so a poisoned tool is never
+  advertised.
+- `create_lua_tool`'s description now states the rules (the model no longer
+  has to learn them from a rejection).
+- 33 new tests (422 total, all green); fmt + clippy -D warnings clean; live
+  check: the 12 scripted tools on this machine still load, no skips.
+
 ### Phase 48 — 2026-08-10 (external research landing: smolagents + OpenHands)
 Four mechanisms borrowed from the research round landed:
 - **Parallel tool execution** (OpenHands' ParallelToolExecutor): when

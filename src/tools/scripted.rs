@@ -139,6 +139,16 @@ impl LuaTool {
                     // substructures (e.g. `properties` that is not an
                     // object) so they never reach the LLM endpoint.
                     schema = sanitize_schema(v);
+                    // Repair is not enough: a schema that still has a bad
+                    // type, a `required` key that does not exist, an empty
+                    // enum, or a prose/invalid `pattern` makes every request
+                    // that advertises this tool fail at the endpoint. Such a
+                    // file is refused here — the registry logs and skips it.
+                    crate::tools::schema_check::validate(&schema).map_err(|e| {
+                        anyhow::anyhow!(
+                            "invalid -- schema: header ({e}); tool '{name}' not registered"
+                        )
+                    })?;
                 } else if let Some(rest) = line.strip_prefix("-- requires:") {
                     // Comma-separated list of tool names. Whitespace and
                     // empty tokens are dropped; unknown names are allowed

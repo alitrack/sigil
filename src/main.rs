@@ -188,9 +188,9 @@ async fn main() -> Result<()> {
         prompt_state: prompt_state.clone(),
         // Agent-loop Lua hooks (P-A thin-core roadmap).
         hooks: Some(hooks.clone()),
-        // Dynamic skill selection: inline at most 3 relevant skills
-        // per turn (keyword-overlap ranked).
-        max_inline_skills: 3,
+        // Dynamic skill selection: inline at most
+        // --max-inline-skills (default 3) relevant skills per turn.
+        max_inline_skills: cli.max_inline_skills,
         // Cross-instance sync: reload the prompt state when another
         // sigil process edits the harness dir.
         sync_dir: cli.harness_dir.as_deref().map(std::path::PathBuf::from),

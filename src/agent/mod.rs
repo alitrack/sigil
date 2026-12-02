@@ -140,18 +140,23 @@ impl AgentConfig {
     /// hooks, this one is lenient).
     pub fn system_prompt_for(&self, prompt: &str) -> String {
         let state = self.prompt_state.read().unwrap_or_else(|e| e.into_inner());
-        let base = if state.skills.is_empty() || self.max_inline_skills == 0 {
+        let base = if state.skills.is_empty() {
             state.system_prompt.clone()
         } else {
+            // The full index is always shown when any skill exists —
+            // including at max_inline_skills == 0 ("index only": the model
+            // sees what exists and read_file's bodies on demand).
             let mut p = state.system_prompt.clone();
             p.push_str(&crate::harness::Harness::skills_index_only_from(
                 &state.skills,
             ));
-            p.push_str(&crate::harness::inline_skills_for(
-                prompt,
-                &state.skills,
-                self.max_inline_skills,
-            ));
+            if self.max_inline_skills > 0 {
+                p.push_str(&crate::harness::inline_skills_for(
+                    prompt,
+                    &state.skills,
+                    self.max_inline_skills,
+                ));
+            }
             p
         };
         if let Some(hooks) = &self.hooks {

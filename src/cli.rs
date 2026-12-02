@@ -25,6 +25,12 @@ pub struct Cli {
     #[arg(long, default_value_t = 0, global = true)]
     pub max_steps: u32,
 
+    /// Max skills inlined per turn by keyword-overlap relevance
+    /// (default 3). The full skill index is always shown; 0 = index
+    /// only (no inlining, bodies load via read_file).
+    #[arg(long, default_value_t = 3, global = true)]
+    pub max_inline_skills: usize,
+
     /// Config file (default: platform config dir —
     /// ~/.config/sigil/config.toml on Linux, %APPDATA%\sigil\config.toml on Windows).
     #[arg(long, global = true)]

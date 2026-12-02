@@ -13,6 +13,41 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 75 — 2026-12-02 (skills payload: configurable inline budget + A/B PoC)
+
+The index+inline mechanism already existed (keyword-overlap top-N inlining,
+full index always shown, bodies >2KB never inlined) but the budget was
+hardcoded to 3 and its net benefit had never been measured. Changes:
+
+- `--max-inline-skills <N>` CLI flag (default 3; 0 = index only).
+- Skill index now lists each skill's file name, so on-demand `read_file`
+  needs no path guessing; dropped the stale reference to a `list_skills`
+  tool that does not exist as a standalone tool (it is only an
+  `improve_harness` action).
+
+A/B PoC (single knapsack-style task, 27B endpoint, n=1 — directional only).
+Four arms, all solved correctly:
+
+| arm | steps | prompt tokens | cache hit |
+|---|---|---|---|
+| no skills at all | 3 | 18,301 | 11,200 |
+| index only (0) | **4** | 32,274 | 29,600 |
+| inline-3 (default) | 3 | 33,966 | 21,600 |
+| inline-99 | 3 | 33,860 | 32,000 |
+
+Headline: index-only ≈ inline-3 (−5% prompt, +1 step) — on this task the
+on-demand round-trip (index text + one extra read_file carrying the body
+back into the transcript) eats the savings, so the *net* benefit of radical
+indexing is negative here. The earlier "46% cheaper" impression came from
+measuring the no-skills arm under an index-only label — a semantics bug
+pi's review caught: `max_inline_skills == 0` used to skip the index too.
+That is fixed: 0 now renders the full index and inlines nothing.
+inline-3 ≈ inline-99: with accurate relevance ranking, inlining more adds
+nothing here. Default stays 3. Honest boundary: single task, solvable
+without skill bodies; the trade-off can flip on tasks the model cannot
+start without a skill (where index-only's extra step still terminates —
+the mechanism works, it just isn't free).
+
 ### Phase 74 — 2026-12-02 (edit tool: exact-match replacement)
 
 The tool face had read_file and write_file but nothing between them: to

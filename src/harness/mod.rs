@@ -149,9 +149,9 @@ impl Harness {
         Ok(h)
     }
 
-    /// Render a compact index of all skills (name + description only,
-    /// no bodies) so the model knows the full library exists and can
-    /// read any skill's body on demand via read_file / list_skills.
+    /// Render a compact index of all skills (name + description + file
+    /// name, no bodies) so the model knows the full library exists and
+    /// can read any skill's body on demand via read_file.
     /// This is the "on-demand loading" half: index stays cheap no matter
     /// how large the library grows; only the relevant top-N bodies are
     /// actually inlined per turn. Takes `&[Skill]` so the agent loop can
@@ -162,11 +162,19 @@ impl Harness {
         }
         let mut out = String::from("\n\n# Available skills\n\n");
         for s in skills {
-            out.push_str(&format!("- **{}** — {}\n", s.name, s.description));
+            let file = s
+                .path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("<name>.md");
+            out.push_str(&format!(
+                "- **{}** — {} (file: `{}`)\n",
+                s.name, s.description, file
+            ));
         }
         out.push_str(
-            "Read a skill's full content on demand with read_file \
-             (or list_skills for names + descriptions).\n",
+            "Load a skill's full content on demand: read_file on that file \
+             inside the harness skills directory.\n",
         );
         out
     }

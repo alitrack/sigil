@@ -208,10 +208,14 @@ fn agent_config_inlines_relevant_skills_per_prompt() {
     assert!(p.contains("# Available skills"));
     assert!(!p.contains("<skill name=\"math-notes\">"));
 
-    // max_inline_skills = 0 → no skills section at all.
+    // max_inline_skills = 0 → index only: the full index stays (the model
+    // must know the library exists), no body inlined.
     let mut cfg2 = cfg.clone();
     cfg2.max_inline_skills = 0;
-    assert_eq!(cfg2.system_prompt_for("answer this math question"), "base");
+    let p = cfg2.system_prompt_for("answer this math question");
+    assert!(p.starts_with("base"));
+    assert!(p.contains("# Available skills"));
+    assert!(!p.contains("<skill name=\"math-notes\">"));
 }
 
 #[test]

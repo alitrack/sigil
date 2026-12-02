@@ -31,6 +31,12 @@ pub struct Cli {
     #[arg(long, default_value_t = 3, global = true)]
     pub max_inline_skills: usize,
 
+    /// Comma-separated tool names to unregister at startup (e.g.
+    /// "edit,search"). For A/B runs and minimal tool faces; the default
+    /// registers everything.
+    #[arg(long, value_name = "NAMES", global = true)]
+    pub disable_tools: Option<String>,
+
     /// Config file (default: platform config dir —
     /// ~/.config/sigil/config.toml on Linux, %APPDATA%\sigil\config.toml on Windows).
     #[arg(long, global = true)]

@@ -13,6 +13,41 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 77 — 2026-12-02 (--disable-tools flag + first coding A/B: the bottleneck is steps, not tooling)
+
+`--disable-tools <names>` unregisters tools at startup (A/B runs and
+minimal faces). Smoke-verified: the model's tool list drops the named
+tools, unknown names warn on stderr.
+
+First coding A/B (sandbox clone of this repo, 3 tasks x 2 arms — full
+face vs the same face minus edit+search (31 of 33 tools remained: git,
+memory, delegate, evolution all still present), 27B, --max-steps 10, n=1
+per cell):
+
+| task | arm | steps | prompt | completion | verdict |
+|---|---|---|---|---|---|
+| T1 probe-line edit | full | 10 | 145,011 | 1,410 | PASS |
+| T1 | −edit,−search | 10 | 154,930 | 2,062 | PASS |
+| T2 constant rename (4 sites) | full | 10 | 140,291 | 1,246 | PASS |
+| T2 | −edit,−search | 10 | 137,250 | 1,471 | PASS |
+| T3 find trait decl, add doc line | full | 10 | 119,594 | 1,358 | FAIL |
+| T3 | −edit,−search | 10 | 132,500 | 1,072 | FAIL |
+
+Findings, stated honestly: every run hit the 10-step ceiling, so prompt
+tokens measure the step budget more than tool-face efficiency — the
+headline numbers (T1 −6.4% full, T2 +2%) are inside run-to-run noise.
+Pass rate was identical (T1/T2 pass, T3 fails both arms; working
+hypothesis: the task needs distinguishing a trait declaration from
+impls, which 27B did not manage — the losing-arm state was overwritten
+by the next clone, so the failure mode is unrecoverable). completion
+tokens were lower with the full face on 2 of 3 tasks. The one
+qualitative observation (n=1, and both arms had bash, so this is
+behavior, not capability): the −edit,−search arm's T3 model used bash to
+delete the sandbox's entire worktree (git status all-D afterwards).
+Real measurement of edit/search savings needs a higher step budget
+(16-20), a 5-8 task pool, and task-shaped constraints; this round's
+deliverable is the flag and the honest baseline.
+
 ### Phase 76 — 2026-12-02 (search tool: ripgrep via `rg --json`, grep fallback)
 
 `bash` could already run rg; the dedicated tool buys capped, structured

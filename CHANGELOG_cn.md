@@ -12,6 +12,34 @@ ACP 客户端、delegate 消息总线下线、plan DSL 冻结在非默认
 feature）。376 测试。
 
 
+### Phase 77 — 2026-12-02（--disable-tools 开关 + 首次 coding A/B：瓶颈在步数不在工具面）
+
+`--disable-tools <names>` 启动时摘除指定工具（A/B 与最小工具面用）。
+smoke 三连验证：模型工具清单确实少掉被摘工具、未知名字 stderr 警告。
+
+首次 coding A/B（本仓库沙箱副本、3 题 × 2 臂——全工具面 vs 同一面摘掉
+edit+search（33 工具剩 31：git/记忆/delegate/进化工具都在）、27B、
+--max-steps 10、每格 n=1）：
+
+| 任务 | 臂 | 步数 | prompt | completion | 判定 |
+|---|---|---|---|---|---|
+| T1 探针行编辑 | 全 | 10 | 145,011 | 1,410 | PASS |
+| T1 | −edit,−search | 10 | 154,930 | 2,062 | PASS |
+| T2 常量重命名（4 处） | 全 | 10 | 140,291 | 1,246 | PASS |
+| T2 | −edit,−search | 10 | 137,250 | 1,471 | PASS |
+| T3 找 trait 声明加注释 | 全 | 10 | 119,594 | 1,358 | FAIL |
+| T3 | −edit,−search | 10 | 132,500 | 1,072 | FAIL |
+
+诚实结论：所有 run 都撞 10 步上限，prompt tokens 量的是步数预算而非
+工具面效率——头条数字（T1 全 −6.4%、T2 +2%）在跑间噪声内。通过率两臂
+一致（T1/T2 过、T3 双臂不过；工作假设：要区分 trait 声明与实现，27B
+没做到——失败臂现场被下次 clone 覆盖，失败模式不可复盘）。completion
+tokens 全工具臂 3 题中 2 题更省。唯一定性观察（n=1，且两臂都有 bash，
+这是行为差异不是能力差异）：−edit,−search 臂的 T3 模型用 bash 把沙箱
+整个 worktree 删了（事后 git status 全 D）。edit/search 的真实节省要
+更高步数（16-20）、5-8 题池、任务形约束才能测出；本轮交付的是开关 +
+诚实基线。
+
 ### Phase 76 — 2026-12-02（search 工具：调系统 ripgrep `rg --json`，grep 兜底）
 
 bash 本就能跑 rg；专用工具买到的是：封顶结构化输出（`path:行: 文本`，

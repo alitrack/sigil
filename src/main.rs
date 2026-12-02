@@ -222,6 +222,21 @@ async fn main() -> Result<()> {
         cli.harness_dir.as_deref().map(std::path::PathBuf::from),
     )));
 
+    // A/B / minimal tool faces: drop the named tools after ALL built-in,
+    // memory, MCP and delegate tools are registered, so the disable list
+    // covers everything the model could otherwise see. Unknown names warn
+    // on stderr (a typo should not silently pass in an A/B run) but do not
+    // break startup.
+    if let Some(disabled) = cli.disable_tools.as_deref() {
+        for name in disabled.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let existed = tools.specs().iter().any(|s| s.name == name);
+            tools.unregister(name);
+            if !existed {
+                eprintln!("--disable-tools: no tool named {name:?} (ignored)");
+            }
+        }
+    }
+
     if cli.list_sessions {
         let sessions_dir = cli
             .sessions_dir

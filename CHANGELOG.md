@@ -13,6 +13,38 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 78 — 2026-12-02 (formal coding A/B at 20 steps: the lean face wins, task-dependently)
+
+Re-run of the Phase 77 experiment with the design flaws fixed
+(--max-steps 20, 6-task pool incl. rename/locate/annotate shapes, fresh
+sandbox per run, mechanical grading). 12/12 PASS. Per-cell n=1, 27B:
+
+| task | full face | lean (−edit,−search) | delta |
+|---|---|---|---|
+| T1 probe-line edit | 3 st / 36,158 | 4 st / 47,082 | full −23% |
+| T2 const rename ×4 | 7 st / 107,663 | 5 st / 53,012 | **lean −51%** |
+| T3 trait-decl doc line | 6 st / 66,959 | 5 st / 53,691 | lean −20% |
+| T4 fn rename ×2 | 9 st / 144,511 | 7 st / 104,528 | **lean −28%** |
+| T5 locate struct + doc | 4 st / 43,917 | 4 st / 42,341 | ≈even |
+| T6 two-file `//!` append | 4 st / 40,154 | 4 st / 38,387 | ≈even |
+
+Totals: full 439k vs lean 339k prompt tokens — the lean face saved ~23%
+overall. Read with the Phase 77 lesson (tool-face deltas were noise at
+10 steps) this is the first run where a real gap shows, and it points
+the *other* way from the pi-1.6.0-inspired hypothesis: for this model on
+small edits, bash+sed/grep paths beat the dedicated edit tool (whose
+read-then-edit protocol adds a turn) on batch renames, and even on
+locate-then-annotate tasks where `search` was expected to pay off.
+Full-face wins only the single-point insertion (T1). completion tokens
+went the other way (full 3.9k vs lean 2.9k, +34% — the edit protocol's
+smaller diffs), but prompt dominates. Honest boundaries: single model,
+n=1 per cell, small-edit tasks only; the edit tool's hypothesized edge
+on large-file precise surgery (avoiding whole-file rewrites) is
+untested here. Net change to defaults: none — both faces stay available
+via --disable-tools; the CHANGELOG Phase 75 A/B precedent (headline
+overturns) now has a second instance. No code changed in this phase;
+data recorded from /tmp/coding_ab2/results.txt.
+
 ### Phase 77 — 2026-12-02 (--disable-tools flag + first coding A/B: the bottleneck is steps, not tooling)
 
 `--disable-tools <names>` unregisters tools at startup (A/B runs and

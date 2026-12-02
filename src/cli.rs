@@ -37,6 +37,13 @@ pub struct Cli {
     #[arg(long, value_name = "NAMES", global = true)]
     pub disable_tools: Option<String>,
 
+    /// Prompt-token budget that gates proactive context compaction
+    /// (default: config file [agent].max_context_tokens, else 48000).
+    /// Long tasks against a large-window endpoint can raise it here
+    /// without touching the config file.
+    #[arg(long, value_name = "TOKENS", global = true)]
+    pub max_context_tokens: Option<usize>,
+
     /// Config file (default: platform config dir —
     /// ~/.config/sigil/config.toml on Linux, %APPDATA%\sigil\config.toml on Windows).
     #[arg(long, global = true)]

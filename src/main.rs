@@ -197,7 +197,9 @@ async fn main() -> Result<()> {
         // Default transcript threshold reserves headroom for tools and output.
         // Message-count compaction is opt-in to preserve short cached histories.
         max_context_messages: config.max_context_messages,
-        max_context_tokens: config.max_context_tokens,
+        // CLI override wins over the config file (same precedence as the
+        // other global flags).
+        max_context_tokens: cli.max_context_tokens.unwrap_or(config.max_context_tokens),
         goals: Some(goals),
         // Where goals.jsonl lives — the agent loop persists turn-budget
         // auto-pauses there (same dir the manage_goals tool writes).

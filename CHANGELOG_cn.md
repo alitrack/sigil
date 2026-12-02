@@ -12,6 +12,33 @@ ACP 客户端、delegate 消息总线下线、plan DSL 冻结在非默认
 feature）。376 测试。
 
 
+### Phase 79 — 2026-12-02（--max-context-tokens CLI 开关；48k 默认值的代价实测）
+
+「压缩过早」假设（此前 UNVERIFIED）的机制审计：预算**并非硬编码**——
+`[agent].max_context_tokens` 一直可配，默认 48000——但这个默认对大窗口
+端点是错的：对 262k 窗口的部署，48000 只敢用 18% 窗口；且每轮的用量
+校准（`PromptBudget::observe`，scale=actual/estimated）会放大误触发——
+真实 token 一旦跑赢 chars/4 冷估算，缩放后的 transcript 就越过上限，
+旧历史被折叠，模型只好重新推导刚丢的状态。
+
+修复：`--max-context-tokens <TOKENS>`（global，CLI 覆盖 config 文件，
+与其余 global flag 同优先级）。466 测试绿。
+
+默认值代价实测（T4 函数改名、同题、n=1、27B）：
+
+| 预算 | 步数 | prompt | cache 命中 | 判定 |
+|---|---|---|---|---|
+| 默认 48k | 7 | 106,877 | 88,000 | PASS |
+| --max-context-tokens 200000 | 5 | 54,616 | 52,000 | PASS |
+
+放开预算后同题 prompt **省 49%**、少 2 步——本轮战役最强单杠杆。诚实
+边界：n=1、单一任务形、单一端点；最优默认值理应随端点窗口缩放，而
+OpenAI 兼容 API 不暴露窗口大小，所以当下诚实的动作是给 flag 而非再
+拍一个魔法默认。复审备注（非阻塞）：传 0 走 compact_with 的「禁用
+token 轴」路径（help 未写明该哨兵语义）；抬高预算会连带抬高子代理
+默认（继承 agent config）——长任务下符合预期，但未单独实测。仅
+CHANGELOG 双语记录；README 不动（global flag 走 --help 文档化）。
+
 ### Phase 78 — 2026-12-02（正式 coding A/B：20 步下精简工具面胜出，且按任务依赖）
 
 修正 Phase 77 设计缺陷后重跑（--max-steps 20、6 题池含改名/定位/注释

@@ -13,6 +13,42 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 79 — 2026-12-02 (--max-context-tokens CLI flag; the 48k default measured as a real cost)
+
+Mechanism audit of the "compaction fires too early" hypothesis
+(previously UNVERIFIED): the budget is NOT hardcoded —
+`[agent].max_context_tokens` has always been configurable with a 48000
+default — but the default is what's wrong for large-window endpoints:
+against the 262k-context deployments this harness targets, 48000 spends
+18% of the window, and the per-turn usage calibration
+(`PromptBudget::observe`, scale = actual/estimated) amplifies the
+misfire — once real tokens run ahead of the chars/4 cold estimate the
+scaled transcript crosses the limit and old history gets folded, so the
+model re-derives state it recently had.
+
+Fix shipped: `--max-context-tokens <TOKENS>` (global, CLI wins over the
+config file, same precedence as the other global flags). 466 tests
+green.
+
+Measured cost of the default (T4 fn-rename, same task, n=1, 27B):
+
+| budget | steps | prompt | cache-hit | verdict |
+|---|---|---|---|---|
+| default 48k | 7 | 106,877 | 88,000 | PASS |
+| --max-context-tokens 200000 | 5 | 54,616 | 52,000 | PASS |
+
+The raised budget cut prompt tokens **49%** and 2 steps on the identical
+task — the strongest single-lever result in this campaign. Boundaries:
+n=1, one task shape, one endpoint; the optimal default probably scales
+with the endpoint window, which the OpenAI-compatible API does not
+expose, so the flag (not a new magic default) is the honest move for
+now. Known notes from review (non-blocking): passing 0 hits the
+compact_with "token axis disabled" path (see help wording gap); a raised
+budget also lifts the sub-agent's default since it inherits the agent
+config — intended for long tasks, untested separately. docs note in
+both changelogs only; README flag list unchanged (global flags are
+documented via --help).
+
 ### Phase 78 — 2026-12-02 (formal coding A/B at 20 steps: the lean face wins, task-dependently)
 
 Re-run of the Phase 77 experiment with the design flaws fixed

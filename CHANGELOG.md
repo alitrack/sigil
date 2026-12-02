@@ -13,6 +13,25 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 76 — 2026-12-02 (search tool: ripgrep via `rg --json`, grep fallback)
+
+`bash` could already run rg; the dedicated tool buys capped, structured
+output (`path:line: text`, default 50 hits, per-file `--max-count`), smart
+case, glob filtering, and no shell quoting for the model to get wrong.
+Implementation spawns the system `rg --json` binary (30s timeout) and parses
+only `match` events; when rg is missing the same call falls back to
+`grep -rnI` so the model never hits a dead end. Read-only ring
+(`safety::ring_of`); the search root passes `authorize_read` AND every hit
+line is re-filtered through the credential-path denylist — a recursive
+search descends past the root, so per-hit filtering is what keeps
+`~/.ssh`-style matches out of the transcript (pi review round 1 caught the
+root-only gap as a P1). Both rg and grep are capped (default 50 hits,
+per-file `--max-count`), timed out at 30s, and killed on drop.
+10 unit tests (rg-hit, no-match, smart-case, glob, denylist-per-hit,
+grep-path-prefix filter, parser incl. fallback semantics, caps); suite at
+466 green. Model smoke: located a fn definition + distinguished it from
+call sites in 2 steps.
+
 ### Phase 75 — 2026-12-02 (skills payload: configurable inline budget + A/B PoC)
 
 The index+inline mechanism already existed (keyword-overlap top-N inlining,

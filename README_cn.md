@@ -246,7 +246,7 @@ llama.cpp、DeepSeek 等。配置文件位于平台配置目录
 
 - **原生工具调用** — 流式补全 + 非流式重放拿完整 tool-call 负载
   （OpenAI function-calling；兼容任意后端）。
-- **工具** — `bash`、`read_file`、`edit`、`write_file`、`git_status/diff/log`，
+- **工具** — `bash`、`read_file`、`edit`、`write_file`、`search`、`git_status/diff/log`，
   加上 **Lua 脚本化工具**（`配置目录/sigil/tools/*.lua`，文件名 = 工具名，
   `-- desc:` / `-- schema:` 头部注释）。
 - **嵌入式 LuaJIT + FFI** — `mlua` + vendored LuaJIT。脚本可

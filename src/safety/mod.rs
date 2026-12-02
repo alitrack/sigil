@@ -44,7 +44,7 @@ pub enum Ring {
 /// Classify a tool name into an execution ring.
 pub fn ring_of(name: &str) -> Ring {
     match name {
-        "read_file" | "git_status" | "git_diff" | "git_log" => Ring::ReadOnly,
+        "read_file" | "search" | "git_status" | "git_diff" | "git_log" => Ring::ReadOnly,
         "create_lua_tool" => Ring::Harness,
         _ => Ring::Workspace,
     }
@@ -131,6 +131,17 @@ pub fn is_credential_path(path: &Path) -> bool {
             return false;
         }
     }
+    CREDENTIAL_PATHS
+        .iter()
+        .any(|frag| shown.contains(&frag.to_lowercase()))
+}
+
+/// True if `shown` (already a normalized string path) looks like a
+/// credential-store path. Shared by `is_credential_path` and the search
+/// tool (per-hit filtering: a recursive search descends past the
+/// denylisted search root, so per-file denylisting must be re-applied).
+pub(crate) fn contains_credential_path(shown: &str) -> bool {
+    let shown = shown.to_lowercase();
     CREDENTIAL_PATHS
         .iter()
         .any(|frag| shown.contains(&frag.to_lowercase()))

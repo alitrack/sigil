@@ -297,7 +297,7 @@ file > defaults. `--tools-dir` (Lua tools, default `config dir/sigil/tools/`),
 - **Native tool-calling** — streamed completions, non-streaming replay for
   full tool-call payloads (OpenAI function-calling; works against any
   compatible backend).
-- **Tools** — `bash`, `read_file`, `edit`, `write_file`, `git_status/diff/log`,
+- **Tools** — `bash`, `read_file`, `edit`, `write_file`, `search`, `git_status/diff/log`,
   plus **Lua scripted tools** (`config dir/sigil/tools/*.lua`, filename = tool name,
   `-- desc:` / `-- schema:` headers).
 - **Embedded LuaJIT + FFI** — `mlua` with vendored LuaJIT. Scripts can

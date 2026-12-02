@@ -27,6 +27,7 @@ pub mod memory;
 pub mod plan_pool;
 pub mod schema_check;
 pub mod scripted;
+pub mod search;
 pub mod subagent;
 pub mod versions;
 
@@ -460,6 +461,7 @@ impl ToolRegistry {
         registry.register(Arc::new(files::ReadFileTool::new()));
         registry.register(Arc::new(files::WriteFileTool::new()));
         registry.register(Arc::new(edit::EditTool::new()));
+        registry.register(Arc::new(search::SearchTool::new()));
         registry.register(Arc::new(git::GitStatusTool::new()));
         registry.register(Arc::new(git::GitDiffTool::new()));
         registry.register(Arc::new(git::GitLogTool::new()));

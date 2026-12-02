@@ -12,6 +12,19 @@ ACP 客户端、delegate 消息总线下线、plan DSL 冻结在非默认
 feature）。376 测试。
 
 
+### Phase 76 — 2026-12-02（search 工具：调系统 ripgrep `rg --json`，grep 兜底）
+
+bash 本就能跑 rg；专用工具买到的是：封顶结构化输出（`path:行: 文本`，
+默认 50 条、单文件 `--max-count`）、智能大小写、glob 过滤、模型不用碰
+shell 转义。实现 = spawn 系统 `rg --json`（30s 超时）只解析 match 事件；
+rg 缺失时同一调用回退 `grep -rnI`，模型不会撞死胡同。只读环（`safety::ring_of`）；搜索根过
+`authorize_read`，且**每条命中行**再过一遍凭据路径 denylist——递归搜索
+会下钻过根目录，per-hit 过滤才把 `~/.ssh` 类命中挡在 transcript 外
+（pi 复审第 1 轮抓的 P1）。rg/grep 双层封顶（默认 50 条 + 单文件
+--max-count）、30s 超时、kill_on_drop。10 个单测（含 denylist 过滤与
+grep 路径前缀过滤），全套 466 绿。模型 smoke：2 步定位函数定义并区分
+调用点。
+
 ### Phase 75 — 2026-12-02（skills 载荷：内联预算可配 + A/B PoC）
 
 索引+相关性内联机制早已存在（keyword-overlap top-N、全量索引常驻、

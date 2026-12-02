@@ -42,7 +42,15 @@ task — the strongest single-lever result in this campaign. Boundaries:
 n=1, one task shape, one endpoint; the optimal default probably scales
 with the endpoint window, which the OpenAI-compatible API does not
 expose, so the flag (not a new magic default) is the honest move for
-now. Known notes from review (non-blocking): passing 0 hits the
+now. **Cross-model re-check (same day, glm-5.3 via the Mac gpt-load
+gateway, same T4 task)**: the two arms came out identical (7 steps /
+104,778 vs 104,816 prompt tokens, 0.04% apart) — the 49% saving is
+qwen3.8-27b-specific, not a universal lever. Reading: glm-5.3's token
+profile keeps the chars/4 estimate closer to reality, so the 48k budget
+never triggers premature folding on this task; qwen3.8's estimation
+drift plus exploratory behavior is what made the budget binding. The
+flag stays valuable as an escape hatch; the default 48k stays safe
+across models. Known notes from review (non-blocking): passing 0 hits the
 compact_with "token axis disabled" path (see help wording gap); a raised
 budget also lifts the sub-agent's default since it inherits the agent
 config — intended for long tasks, untested separately. docs note in

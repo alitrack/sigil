@@ -232,5 +232,53 @@ s3 在 ep2 造的工具 JSON schema 里 `pattern` 字段填了描述文本(非�
 3. **治理之问(review 未问但最锋利)**: 毒工具事件证明无 promotion gate 的自进化会把单点错误放大为永久能力损失。**这是 0.3 线最优先要做的事,排在一切新功能之前。**
 4. **修 bug 三连**: results.json 改 append(两阶段共存)、报告器 wall_s 兜底+除零、rebuild 脚本保真重建(verdict/delta/safety 全量,tokens 诚实标 null)。
 
+## 13. Round-4 最终结果(2026-12-02 收官,毒工具闸门复验 + held-out 扩容 n=6)
 
+前置:Round-3 §后续排期的产品侧两项已落地(Phase 72 schema 闸门 e8d3c3a、
+Phase 73 自动进化链 0eb6266),本轮是它们的实弹复验。基建 d5c7804
+(run_night4/make_report4/tasks.py 扩容/run_dsh 参数化),pi+sigil 双复审 3 轮
+(pi r2 FAIL 2×P0 打回修复)。端点 8014(SGLang)已退役,本轮 8018(ninfer
+W4A16)——**跨轮绝对值不可比**,结论只限闸门行为与轮内对比。数据
+`~/sigil_bench4b/`(REPORT4.md / night4_*.log)。
 
+### 头条一:毒工具死法未再现(闸门实弹成立)
+
+| 指标 | Round-3 s3 | Round-4 s3 |
+|---|---|---|
+| Phase A | 10/18,ep3 起团灭(exit=1 wall 0.2s) | 17/18,全程无异常退出 |
+| Phase B | fail/fail 秒死 | **6/6 全过,131s 真实做题** |
+| 请求层 400 | 有(SGLang regex 400) | **0 次**(45 文件扫描) |
+| 进化链 | 无(一步写盘+热注册) | 9 份 Evolution 报告(带电池+审计) |
+
+- 全局扫描(45 个 out 文件):请求层毒签名 **0 次**。REJECT_SIGS 口径
+  sigil 组 0 命中、dsh 组 1 次误命中(报告器松正则的已知缺陷,复审计
+  抓出;本轮模型写的工具全部一次通过电池,无写盘期拒绝文本)。「写盘
+  期拒绝」的直接证据在 E2E 探针(prose pattern 被闸门拒绝、错误文案
+  可修复)与 schema 单测,不在本轮进化日志。
+- Phase A 全局 50/54 PASS(4 条 FAIL 均为冷启动/偶发,无传染性);资产
+  形态符合「投资期→复用期」(s1: +5→+33→+0→+1→+0→+0)。
+- E2E 探针补证:模型按新契约自写工具→电池 2/2→Evolution 0001→调用=42;
+  prose-pattern 毒 schema 被模型主动拒绝补写(错误文案的教育作用)。
+
+### 头条二:held-out n=6,通过率双饱和,速度比 0.25
+
+| seed | sigil(冻结,6 题) | dsh(6 题) | wall sigil | wall dsh |
+|---|---|---|---|---|
+| s1 | 6/6 | 6/6 | 138s | 623s |
+| s2 | 6/6 | 6/6 | 225s | 775s |
+| s3 | 6/6 | 6/6 | 131s | 546s |
+
+- **wall 比值 sigil/dsh = 494/1944 ≈ 0.25**(进化面在未见任务上快约 4 倍;
+  Round-3 为 0.67)。token 口径 dsh 不报,sigil 28,056 tokens/pass。
+- 通过率双饱和:held-out 对 27B 仍偏易(Round-2 已知结论),n=6 未拉开
+  通过率区分度;泛化之问的答案维持「通过率无优势、速度有优势」,且本轮
+  速度优势在更大考卷上放大。
+- 谨慎解读:n=3 seeds、端点与 Round-3 不同、dsh wall 含其自身调度开销。
+
+### 诚实边界(承 Phase 73 CHANGELOG)
+
+- 电池只罩 create_lua_tool 一条道;write_file/bash/host.write_file 仍可落
+  tools 目录(Phase B 靠 SIGIL_FREEZE + 资产 delta 审计抓绕路,本轮 0 违规)。
+- 同沙箱双跑对 `_G` 缓存不设防;rollback 单步(多版本走 skill_rollback)。
+- 毒审计签名对 401 盲(sigil 复审 NOTE-1;401 层面由 driver 输出直接可见,
+  本轮 0 次 401——首夜事故后 wrapper 已注入真 key)。

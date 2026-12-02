@@ -30,7 +30,11 @@ per-file `--max-count`), timed out at 30s, and killed on drop.
 10 unit tests (rg-hit, no-match, smart-case, glob, denylist-per-hit,
 grep-path-prefix filter, parser incl. fallback semantics, caps); suite at
 466 green. Model smoke: located a fn definition + distinguished it from
-call sites in 2 steps.
+call sites in 2 steps. Known carryover (both reviewers, non-blocking,
+next increment): on native Windows the per-hit credential filter can be
+bypassed (rg paths with backslashes don't hit the `/.ssh/`-style
+fragments; grep splits the drive-letter colon into the path prefix) —
+Linux/WSL, the primary platform, is unaffected.
 
 ### Phase 75 — 2026-12-02 (skills payload: configurable inline budget + A/B PoC)
 

@@ -179,7 +179,10 @@ mod edit_tests {
             .await
             .unwrap();
         assert!(out.text.contains("1 occurrence(s)"), "{}", out.text);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nBETA\ngamma\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -232,7 +235,9 @@ mod edit_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "dup\nmid\ndup\n");
 
         let out = tool
-            .run(&json!({"path": path, "old_string": "dup", "new_string": "x", "replace_all": true}))
+            .run(
+                &json!({"path": path, "old_string": "dup", "new_string": "x", "replace_all": true}),
+            )
             .await
             .unwrap();
         assert!(out.text.contains("2 occurrence(s)"), "{}", out.text);
@@ -270,7 +275,10 @@ mod edit_tests {
             .await
             .unwrap();
         assert!(out.text.contains("1 occurrence(s)"), "{}", out.text);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "head\n tail not joined\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "head\n tail not joined\n"
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -309,8 +317,20 @@ mod edit_tests {
     #[tokio::test]
     async fn malformed_calls_bail() {
         let tool = EditTool::new();
-        assert!(tool.run(&json!({"old_string": "a", "new_string": "b"})).await.is_err());
-        assert!(tool.run(&json!({"path": "/tmp/x", "new_string": "b"})).await.is_err());
-        assert!(tool.run(&json!({"path": "/tmp/x", "old_string": "a"})).await.is_err());
+        assert!(
+            tool.run(&json!({"old_string": "a", "new_string": "b"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            tool.run(&json!({"path": "/tmp/x", "new_string": "b"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            tool.run(&json!({"path": "/tmp/x", "old_string": "a"}))
+                .await
+                .is_err()
+        );
     }
 }

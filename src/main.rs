@@ -2,6 +2,7 @@ mod acp;
 mod agent;
 mod cli;
 mod config;
+mod context_probe;
 #[cfg(unix)]
 mod cron;
 #[cfg(unix)]
@@ -181,6 +182,42 @@ async fn main() -> Result<()> {
     // Live prompt state is built above (before the tools); the agent
     // loop shares it with the evolution tools so harness edits apply
     // on the very next turn.
+    // Budget precedence (Phase 80): explicit CLI > explicit config >
+    // auto window-probe (max_model_len x AUTO_COMPACT_SHARE) >
+    // historical 48k fallback. The probe is best-effort with a short
+    // timeout: gateways (gpt-load) strip max_model_len and any failure
+    // silently falls back.
+    let explicit_cli_budget = cli.max_context_tokens;
+    let effective_context_budget = if let Some(t) = explicit_cli_budget {
+        t
+    } else if config.max_context_tokens_set {
+        config.max_context_tokens
+    } else {
+        let probe_client = reqwest::Client::builder().no_proxy().build().ok();
+        let probed = match probe_client {
+            Some(c) => {
+                context_probe::probe_context_window(
+                    &c,
+                    &config.base_url,
+                    Some(&config.api_key),
+                    &config.model,
+                )
+                .await
+            }
+            None => None,
+        };
+        match probed {
+            Some(w) => {
+                let b = context_probe::budget_from_window(w);
+                eprintln!(
+                    "context budget: auto = {w} window x {} -> {b} tokens",
+                    context_probe::AUTO_COMPACT_SHARE
+                );
+                b
+            }
+            None => context_probe::FALLBACK_CONTEXT_TOKENS,
+        }
+    };
     let agent_config = agent::AgentConfig {
         model: config.model.clone(),
         reasoning_effort: config.reasoning_effort.clone(),
@@ -197,9 +234,9 @@ async fn main() -> Result<()> {
         // Default transcript threshold reserves headroom for tools and output.
         // Message-count compaction is opt-in to preserve short cached histories.
         max_context_messages: config.max_context_messages,
-        // CLI override wins over the config file (same precedence as the
-        // other global flags).
-        max_context_tokens: cli.max_context_tokens.unwrap_or(config.max_context_tokens),
+        // Computed above (Phase 80): explicit CLI > explicit config >
+        // auto window-probe > 48k fallback.
+        max_context_tokens: effective_context_budget,
         goals: Some(goals),
         // Where goals.jsonl lives — the agent loop persists turn-budget
         // auto-pauses there (same dir the manage_goals tool writes).

@@ -12,6 +12,35 @@ ACP 客户端、delegate 消息总线下线、plan DSL 冻结在非默认
 feature）。376 测试。
 
 
+### Phase 80 — 2026-12-02（auto 上下文预算：探测 max_model_len × 0.75；业界阈值调查）
+
+Phase 79 发现的根治。当无显式预算（既无 `--max-context-tokens` 也无
+`[agent].max_context_tokens`）时，agent 启动探测端点 `/v1/models`，
+预算 = `max_model_len × 0.75`；网关剥掉该字段（gpt-load）或探测失败
+回落历史默认 48k。显式值永远优先；探测生效时 stderr 打一行实际预算。
+
+0.75 的业界调查（用户要求核实）：
+- Hermes：默认按比例——`threshold: 0.50`，但 <512K 窗口 floor 到 0.75
+  （只升不降）；per-model 覆盖 0.70-0.85；`_MIN_CTX_TRIGGER_RATIO =
+  0.85`；逼近预警 0.90。其 config 注释直接写明设计规则："no single
+  count suits windows from 64K to 1M+, so the ratio decides"——绝对值
+  是 opt-in（`threshold_tokens`），正是 sigil 48k 默认踩进去的坑。
+- pi：`context_window ?? 128000`（provider 目录声明）+ autoCompaction
+  开关。
+- Claude Code：~92% 窗口 auto-compact（公开行为，无源码在手）。
+=> 0.75（Hermes 的 floor）给工具 schema、completion、sigil 的估算漂移
+留 25% headroom；处 0.75-0.92 业界区间的保守侧。
+
+实现：`src/context_probe.rs`（解析 + 推导 + best-effort 异步探测，3s
+超时，`.no_proxy()` 遵守 loopback 规则），main.rs 在 AgentConfig 字面
+量前接线。实弹 smoke：8018（vLLM）探到 262144 → 196,608 并打 stderr
+行；gpt-load（无字段）静默回落；`--max-context-tokens 100000` 仍压过
+探测。469 测试绿（+3 probe 单测），fmt/clippy 干净。复审备注（非阻塞，
+大意照录）：调查值应 pin 版本号（Hermes/pi 都在动）；`.no_proxy()` 的
+理由只写在本 changelog 没写进代码注释；探测位于子命令分发之前——
+`sigil session list` 等无模型子命令也会白付一次 best-effort GET
+（正常 ~10ms，上限 3s）——挪到分发之后是显然的后续打磨。
+
 ### Phase 79 — 2026-12-02（--max-context-tokens CLI 开关；48k 默认值的代价实测）
 
 「压缩过早」假设（此前 UNVERIFIED）的机制审计：预算**并非硬编码**——

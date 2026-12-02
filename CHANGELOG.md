@@ -13,6 +13,44 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 80 — 2026-12-02 (auto context budget: probe `max_model_len`, share 0.75; industry threshold survey)
+
+Root fix for the Phase 79 finding. When no explicit budget is set
+( neither `--max-context-tokens` nor `[agent].max_context_tokens` ), the
+agent now probes the endpoint's `/v1/models` and derives the budget as
+`max_model_len × 0.75`; gateways that strip the field (gpt-load) and any
+probe failure fall back to the historical 48k. Explicit values always
+win; the effective budget is printed to stderr when probed.
+
+Industry survey behind the 0.75 share (asked for by the user):
+- Hermes: ratio-based by default — `threshold: 0.50` with a raise-only
+  floor at 0.75 for sub-512K windows; per-model overrides 0.70-0.85;
+  `_MIN_CTX_TRIGGER_RATIO = 0.85`; approach-warning at 0.90. Its config
+  comment states the design rule outright: "no single count suits
+  windows from 64K to 1M+, so the ratio decides" — absolute caps are
+  opt-in (`threshold_tokens`), exactly the trap sigil's 48k default
+  walked into.
+- pi: `context_window ?? 128000` from the provider catalog +
+  autoCompaction switch.
+- Claude Code: auto-compact around ~92% of the window (public behavior,
+  no source at hand).
+=> 0.75 (Hermes' floor) leaves 25% headroom for tool schemas, the
+completion, and sigil's estimation drift; conservative side of the
+0.75-0.92 industry band.
+
+Implementation: `src/context_probe.rs` (parse + derive + best-effort
+async probe, 3s timeout, `.no_proxy()` per the loopback rule) wired in
+main.rs ahead of the AgentConfig literal. Live smokes: 8018 (vLLM)
+probes 262144 → 196,608 with a stderr line; gpt-load (no field) falls
+back silently; `--max-context-tokens 100000` still wins over the probe.
+469 tests green (+3 probe unit tests), fmt/clippy clean. Review notes
+(non-blocking, recorded verbatim-in-substance): survey values should be
+version-pinned (Hermes/pi move); the `.no_proxy()` rationale lives in
+this changelog, not the code comment; and the probe sits ahead of
+subcommand dispatch, so model-less subcommands (`sigil session list`
+etc.) pay one best-effort GET (normally ~10ms, capped at 3s) — moving
+it behind dispatch is the obvious future polish.
+
 ### Phase 79 — 2026-12-02 (--max-context-tokens CLI flag; the 48k default measured as a real cost)
 
 Mechanism audit of the "compaction fires too early" hypothesis

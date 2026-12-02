@@ -118,6 +118,9 @@ pub struct Config {
     pub max_steps: u32,
     pub max_context_messages: usize,
     pub max_context_tokens: usize,
+    /// True when the budget came from the config file or CLI rather than
+    /// the built-in default — gates the auto window-probe (Phase 80).
+    pub max_context_tokens_set: bool,
     /// Ask the model to restate its plan every N agent-loop steps
     /// (0 = off). Keeps long multi-tool turns on track instead of drifting;
     /// a checkpoint is injected, then removed on the next step so history
@@ -200,6 +203,7 @@ impl Config {
             system_prompt,
             max_steps,
             max_context_messages: file_cfg.agent.max_context_messages.unwrap_or(0),
+            max_context_tokens_set: file_cfg.agent.max_context_tokens.is_some(),
             max_context_tokens: file_cfg.agent.max_context_tokens.unwrap_or(48_000),
             planning_interval: file_cfg.agent.planning_interval.unwrap_or(0),
             mcp_servers,

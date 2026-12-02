@@ -13,6 +13,18 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 74 — 2026-12-02 (edit tool: exact-match replacement)
+
+The tool face had read_file and write_file but nothing between them: to
+change one line the model had to ship the whole file through the transcript.
+`edit` names the exact old text and its replacement — matches must be exact
+(whitespace included) and unique; ambiguity is rejected *with a count* so the
+model can add context or pass `replace_all=true`. Empty `old_string` and
+no-op edits are rejected. Both read and write safety policies apply (the
+read check keeps credential stores out of the transcript). 9 unit tests;
+suite at 456 green. Coding-agent A/B (tokens/task vs write_file) is pending —
+the tool is delivered, the win is not yet measured.
+
 ### Phase 73 — 2026-12-01 (automatic evolution chain: candidate → evaluate → promote → rollback)
 Phase 72 closed the schema hole. This closes the *process* hole around it:
 `create_lua_tool` still wrote a file and hot-registered it in one step, so

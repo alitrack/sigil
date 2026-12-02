@@ -17,6 +17,7 @@ pub mod ask;
 pub mod bash;
 pub mod delegate;
 pub mod evolve;
+pub mod edit;
 pub mod files;
 pub mod git;
 pub mod goals_tool;
@@ -458,6 +459,7 @@ impl ToolRegistry {
         registry.register(Arc::new(bash::BashTool::new()));
         registry.register(Arc::new(files::ReadFileTool::new()));
         registry.register(Arc::new(files::WriteFileTool::new()));
+        registry.register(Arc::new(edit::EditTool::new()));
         registry.register(Arc::new(git::GitStatusTool::new()));
         registry.register(Arc::new(git::GitDiffTool::new()));
         registry.register(Arc::new(git::GitLogTool::new()));

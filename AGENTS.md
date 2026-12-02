@@ -86,6 +86,7 @@ src/
     ├── mod.rs       # Tool trait + ToolRegistry (unified lookup, hot registration)
     ├── bash.rs      # bash tool
     ├── files.rs     # read_file / write_file
+    ├── edit.rs      # edit (exact-match replace, unique or replace_all)
     ├── git.rs       # git_status / git_diff / git_log (read-only)
     ├── scripted.rs  # Lua scripted tools from %APPDATA%\sigil\tools (Win) / ~/.config/sigil/tools (Linux)
     ├── evolve.rs    # create_lua_tool + improve_harness (AHE: tools + instruction layer)

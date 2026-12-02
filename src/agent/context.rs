@@ -233,7 +233,7 @@ fn extract_file_ops(messages: &[ChatMessage]) -> (Vec<String>, Vec<String>) {
                 let path = path.to_string();
                 match c.name.as_str() {
                     "read_file" => push_read(path),
-                    "write_file" => push_modified(path),
+                    "write_file" | "edit" => push_modified(path),
                     _ => {}
                 }
             }

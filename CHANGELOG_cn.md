@@ -12,6 +12,16 @@ ACP 客户端、delegate 消息总线下线、plan DSL 冻结在非默认
 feature）。376 测试。
 
 
+### Phase 74 — 2026-12-02（edit 工具：精准匹配替换）
+
+工具面在 read_file 和 write_file 之间缺一档：改一行也要把整个文件在
+transcript 里搬运一遍。`edit` 让模型点名精确的旧文本与替换文本——匹配
+必须精确（含空白）且唯一；有歧义时**带计数拒绝**，模型可以补上下文或
+传 `replace_all=true`。空 `old_string` 与无变化编辑直接拒绝。读、写两侧
+安全策略同时生效（读侧检查防止凭据文件内容进 transcript）。9 个单测，
+全套 456 绿。coding 场景 A/B（对比 write_file 的 tokens/task）待跑——
+工具已交付，收益尚未实测。
+
 ### Phase 73 — 2026-12-01（自动进化链：候选 → 评估 → 晋级 → 回滚）
 Phase 72 堵上了 schema 的洞，本轮堵「流程」的洞：`create_lua_tool`
 原先一步完成写盘 + 热注册，「模型写了它」和「此后每个请求都带着它」

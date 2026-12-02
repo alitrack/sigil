@@ -96,7 +96,7 @@ async fn run_grep(
             // `path:lineno:text` — check the path prefix only (a pattern
             // like "ssh" must not get hits rejected because the *content*
             // mentions a denylisted fragment).
-            match l.splitn(3, ':').next() {
+            match l.split(':').next() {
                 Some(p) => !crate::safety::contains_credential_path(p),
                 None => true,
             }
@@ -336,7 +336,7 @@ mod search_tests {
         let ok_line = "/home/u/notes.txt:3: my ssh keys rotate monthly";
         let denied_line = "/home/u/.ssh/config:2: Host github";
         for (line, keep) in [(ok_line, true), (denied_line, false)] {
-            let p = line.splitn(3, ':').next().unwrap();
+            let p = line.split(':').next().unwrap();
             assert_eq!(!crate::safety::contains_credential_path(p), keep, "{line}");
         }
     }

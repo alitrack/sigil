@@ -172,11 +172,19 @@ impl LuaRuntime {
         host.set(
             "write_file",
             lua.create_function(|_lua, (path, content): (String, String)| {
-                std::fs::write(
-                    crate::agent::provider::resolve_path(std::path::Path::new(&path)),
-                    &content,
-                )
-                .map_err(|e| mlua::Error::RuntimeError(format!("write_file: {e}")))?;
+                // Write-scope policy: a script-directed write must obey the
+                // same roots as the native `write_file` tool. Without this,
+                // `host.write_file` was an arbitrary absolute-path write with
+                // the process's privileges — a hole `authorize_write` closes
+                // for the tool but not for the helper (review P1/B3).
+                let resolved = crate::safety::authorize_write(std::path::Path::new(&path))
+                    .map_err(|e| mlua::Error::RuntimeError(format!("write_file: {e}")))?;
+                if let Some(parent) = resolved.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| mlua::Error::RuntimeError(format!("write_file: {e}")))?;
+                }
+                std::fs::write(&resolved, &content)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("write_file: {e}")))?;
                 Ok(())
             })
             .map_err(lua_err)?,
@@ -520,6 +528,81 @@ mod tests {
         let rt = LuaRuntime::new().unwrap();
         let out = rt.run("return 1 + 2").unwrap();
         assert_eq!(out, "3");
+    }
+
+    // ---------------------------------------------------------------------
+    // B3 (review P1): the `host.write_file` Lua helper bypassed the
+    // write-scope authorization that the native `write_file` tool enforces
+    // (`safety::authorize_write`). A script could therefore write to any
+    // path the OS lets it reach, outside the workspace/temp/state roots —
+    // the same hole the native tool is walled off from. Both the default
+    // and the containment build share this helper, so the fix is in the
+    // helper body, not behind the `lua-ffi` feature gate.
+    // ---------------------------------------------------------------------
+
+    /// Pick a writable directory that the write-scope policy does NOT
+    /// authorize, using `authorize_write` itself as the oracle (the same
+    /// function the native `write_file` tool consults). Returns
+    /// `None` — the test skips — if every candidate happens to be inside
+    /// the roots, which would make the boundary un-testable here.
+    fn pick_out_of_roots_target() -> Option<std::path::PathBuf> {
+        // `home` itself is outside the roots (only `home/.sigil` is a root);
+        // `$HOME/sigil-review-b3-out` is a second, less intrusive candidate.
+        let mut cands = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            cands.push(home.clone());
+            cands.push(home.join("sigil-review-b3-out"));
+        }
+        if let Some(parent) = std::env::current_dir()
+            .ok()
+            .and_then(|c| c.parent().map(|p| p.to_path_buf()))
+        {
+            cands.push(parent);
+        }
+        for d in cands {
+            let probe = d.join(format!(".sigil-b3-oracle-{}", std::process::id()));
+            match crate::safety::authorize_write(&probe) {
+                Ok(_) => continue, // inside a root — not a valid target
+                Err(_) => {
+                    if std::fs::create_dir_all(&d).is_ok() {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn lua_write_file_respects_write_scope() {
+        // In-root control: a write inside an authorized root must succeed,
+        // so the test proves the boundary, not blanket refusal.
+        let rt = LuaRuntime::new().unwrap();
+        let ok_dir = std::env::temp_dir().join(format!("sigil-b3-in-{}", std::process::id()));
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        let ok_target = ok_dir.join("in.txt");
+        rt.run(&format!("host.write_file('{}', 'in')", ok_target.display()))
+            .expect("in-root write must succeed");
+        assert!(ok_target.exists());
+
+        // Out-of-roots: the same helper must be refused exactly as the
+        // native `write_file` tool is (and the file must not appear).
+        if let Some(out_dir) = pick_out_of_roots_target() {
+            let target = out_dir.join(format!("b3-{}-x.txt", std::process::id()));
+            let err = rt
+                .run(&format!(
+                    "host.write_file('{}', 'should not land')",
+                    target.display()
+                ))
+                .expect_err("out-of-roots write must be refused");
+            assert!(
+                format!("{err:#}").contains("write_file"),
+                "refusal should come from the write-scope check, got: {err:#}"
+            );
+            assert!(!target.exists(), "out-of-roots write must not touch disk");
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
+        let _ = std::fs::remove_dir_all(&ok_dir);
     }
 
     #[test]

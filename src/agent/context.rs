@@ -164,23 +164,33 @@ impl PromptBudget {
         };
         // Message-count axis (or a must-fit call): nothing to trade off.
         let ungated = forced || max_prompt_tokens == 0;
-        let limit = if ungated {
-            transcript_limit
-        } else {
-            // Deep cut: aim at half the budget.
-            (transcript_limit / 2).max(1)
-        };
-        let (candidate, candidate_tokens) = attempt(limit);
         if ungated {
-            // Message-count axis (or a must-fit call): the message count is the
-            // contract, so a smaller transcript wins even when the summary
-            // costs a few more tokens than the lines it replaced.
+            // The message count is the contract, so a smaller transcript wins
+            // even when the summary costs a few more tokens than the lines it
+            // replaced.
+            let limit = transcript_limit;
+            let (candidate, candidate_tokens) = attempt(limit);
             return if candidate_tokens < transcript_tokens || candidate.len() < messages.len() {
                 candidate
             } else {
                 messages.to_vec()
             };
         }
+        // Token axis. B5: only compact when the request is actually over the
+        // full budget. The old code aimed the candidate at *half* the budget,
+        // so a transcript over the half but still within the full budget
+        // already triggered the trimmer; if the summary landed under the 70%
+        // adoption target it was adopted — rewriting a request that never
+        // needed to fit and dropping mid-history constraints for no reason.
+        // Gate on the full budget first; the deep cut below still runs once
+        // the request genuinely cannot fit.
+        if transcript_tokens + tool_tokens <= max_prompt_tokens {
+            return messages.to_vec();
+        }
+        // Over budget: deep cut to half the budget so one rewrite buys many
+        // steps of headroom.
+        let limit = (transcript_limit / 2).max(1);
+        let (candidate, candidate_tokens) = attempt(limit);
         if candidate_tokens >= transcript_tokens {
             return messages.to_vec();
         }
@@ -726,6 +736,97 @@ mod estimate_tests {
         assert!(
             before - after >= before / 2,
             "one deep cut must remove at least half, so the next rewrite is far              away: before={before} after={after}"
+        );
+    }
+
+    // ---- B5 (review P1): compaction must not fire while the request is
+    // within its configured token budget. The old code aimed the candidate
+    // at *half* the budget, so a transcript that was over the half but still
+    // under the full budget already triggered the trimmer; if the resulting
+    // summary landed under the 70% adoption target it was adopted — rewriting
+    // (and dropping mid-history constraints) a request that never needed to
+    // fit. The gate now checks the full budget first.
+
+    /// A transcript with a mid-history sentinel constraint (a system message
+    /// that is not a previous compaction summary, so it is ordinary history
+    /// that a mid-cut would fold into a truncated excerpt).
+    fn history_with_sentinel() -> Vec<ChatMessage> {
+        let mut h = vec![ChatMessage::system(
+            "You must always keep this sentinel: KEEP_ME",
+        )];
+        for i in 0..20 {
+            // Large tool results make the summary shrink relative to the
+            // content, so a trim actually reduces the size (the B5 shape).
+            h.push(ChatMessage::user(format!("turn {i}")));
+            h.push(ChatMessage::assistant("ran a tool"));
+            h.push(ChatMessage::tool_result(
+                format!("output {i} {}", "x".repeat(4_000)),
+                format!("call-{i}"),
+            ));
+        }
+        h.push(ChatMessage::user("current task"));
+        h
+    }
+
+    /// The exact B5 repro: ~3.9k-token transcript, 5000-token budget (within
+    /// budget, but over the half-budget trigger the old code used). Must not
+    /// be compacted: the sentinel survives and no summary is introduced.
+    #[test]
+    fn within_budget_compaction_does_not_fire() {
+        let history = history_with_sentinel();
+        let transcript = history.iter().map(estimate_message_tokens).sum::<usize>();
+        // Over the half (transcript_limit/2 with no tools == budget/2) but
+        // under the full budget — the band where the old code wrongly fired.
+        let budget = transcript + 600;
+        assert!(
+            transcript > budget / 2,
+            "fixture must sit above the half-budget trigger: {transcript} vs {budget}"
+        );
+        assert!(
+            transcript <= budget,
+            "fixture must be within the full budget: {transcript} vs {budget}"
+        );
+        let out = PromptBudget::default().compact(&history, &[], 0, budget);
+        assert_eq!(
+            serde_json::to_value(&out).unwrap(),
+            serde_json::to_value(&history).unwrap(),
+            "a within-budget transcript must be returned untouched"
+        );
+        // The mid-history sentinel must survive verbatim, not be excerpted.
+        let summary = out
+            .iter()
+            .filter(|m| m.content.starts_with("[earlier conversation compressed]"))
+            .count();
+        assert_eq!(summary, 0, "no summary should be introduced");
+        assert!(
+            out.iter()
+                .any(|m| m.content == "You must always keep this sentinel: KEEP_ME"),
+            "the mid-history sentinel must survive verbatim"
+        );
+    }
+
+    /// The trigger is the *full* budget, not the half the old code used. A
+    /// transcript at or above its own size (100%–200% of budget) is within
+    /// budget and must be returned untouched; a transcript well over budget
+    /// (half its own size) must still compact as damage control.
+    #[test]
+    fn compaction_only_fires_over_the_full_budget() {
+        let history = history_with_sentinel();
+        let transcript = history.iter().map(estimate_message_tokens).sum::<usize>();
+        for share in [100, 125, 150, 200] {
+            let budget = transcript * share / 100;
+            let out = PromptBudget::default().compact(&history, &[], 0, budget);
+            assert_eq!(
+                serde_json::to_value(&out).unwrap(),
+                serde_json::to_value(&history).unwrap(),
+                "a transcript at {share}% of its own size is within budget and must not be rewritten"
+            );
+        }
+        let over = transcript / 2;
+        let out = PromptBudget::default().compact(&history, &[], 0, over);
+        assert!(
+            out.len() < history.len(),
+            "a transcript well over budget must still compact (damage control)"
         );
     }
 

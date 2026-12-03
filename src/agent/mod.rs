@@ -341,6 +341,21 @@ pub enum RunState {
     NoProgress,
 }
 
+impl RunState {
+    /// B9 (RunState 贯通): the stable string form of the outcome, used to
+    /// record a run's terminal state on a delegate handle (`run_state`)
+    /// and in the pipe `[stats]` line (`stop_reason`) so the three entry
+    /// points (CLI / ACP / pipe) machine-distinguish how a run ended
+    /// instead of parsing natural-language text.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RunState::Success => "success",
+            RunState::StepLimitReached => "step_limit",
+            RunState::NoProgress => "no_progress",
+        }
+    }
+}
+
 /// Structured result of a `run_messages` run — the answer text plus
 /// run metadata (borrowed from smolagents' `RunResult`: output +
 /// steps + state). Callers (REPL / daemon / delegate) no longer have

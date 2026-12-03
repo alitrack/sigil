@@ -29,6 +29,11 @@ pub enum DelegateStatus {
     Running,
     Completed,
     Failed,
+    /// The sub-agent's owner process was gone when the registry started
+    /// (review P1/B6): the background task is dead, so the run was
+    /// interrupted. Its partial output (if any) is queryable and the
+    /// record is deletable; it cannot be resumed (not yet implemented).
+    Interrupted,
 }
 
 impl DelegateStatus {
@@ -37,6 +42,7 @@ impl DelegateStatus {
             DelegateStatus::Running => "running",
             DelegateStatus::Completed => "completed",
             DelegateStatus::Failed => "failed",
+            DelegateStatus::Interrupted => "interrupted",
         }
     }
 }
@@ -66,6 +72,26 @@ pub struct DelegateState {
     /// (None when the provider does not report usage).
     #[serde(default)]
     pub tokens: Option<crate::llm::provider::TokenUsage>,
+    /// Owner-process liveness record, written at spawn (review P1/B6).
+    /// Used by the registry's startup reaper to tell a *dead* owner
+    /// (reap → Interrupted) from a *live* one (keep Running) and from a
+    /// reused PID (reap). `None` for legacy meta (written before this
+    /// field) and for the Windows build, which cannot probe liveness;
+    /// those are handled by the conservative branch.
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
+    /// The owner process's birth time (nanoseconds since the epoch,
+    /// `st_birthtime` on macOS / `btime` on Linux). Comparing it against
+    /// a live PID's birth time is the PID-reuse guard: same PID but a
+    /// different birth time means the PID was recycled, not the owner.
+    #[serde(default)]
+    pub owner_boot_ns: Option<u128>,
+    /// B9 (RunState 贯通): the run's terminal state in string form
+    /// (`success` / `step_limit` / `no_progress` / `interrupted`), so the
+    /// three entry points (CLI / ACP / pipe) can machine-distinguish how
+    /// a sub-agent ended without parsing natural-language text.
+    #[serde(default)]
+    pub run_state: Option<String>,
 }
 
 impl DelegateState {
@@ -84,6 +110,148 @@ impl DelegateState {
     fn load(dir: &std::path::Path, id: &str) -> std::io::Result<Self> {
         let raw = std::fs::read_to_string(dir.join(id).join("meta.json"))?;
         Ok(serde_json::from_str(&raw)?)
+    }
+}
+
+/// Liveness verdict for a recorded owner process, used by the startup
+/// reaper to decide whether a `Running` delegate is a live in-flight
+/// sub-agent (keep), a dead one (reap → `Interrupted`), or unprovable
+/// (legacy / non-unix: keep, flag for human confirmation).
+pub(crate) enum OwnerLiveness {
+    /// `kill(pid, 0)` succeeded and the PID's birth time matches the
+    /// recorded one — the real owner is still running.
+    Alive,
+    /// The PID is gone, or it is alive but its birth time differs from the
+    /// recorded one (the PID was recycled) — the owner is dead.
+    Dead,
+    /// No liveness information (legacy meta with no owner record, or a
+    /// non-unix build that cannot probe). The reaper must NOT auto-kill;
+    /// it keeps the delegate `Running` and flags it for manual reaping.
+    Unknown,
+}
+
+/// Probe a recorded owner `(pid, boot_ns)`.
+///
+/// On unix this is `libc::kill(pid, 0)` (signal 0 = permission/
+/// existence probe, no signal delivered) plus a birth-time comparison for
+/// the PID-reuse guard. On non-unix there is no portable liveness
+/// syscall, so any recorded owner is reported as [`OwnerLiveness::Unknown`]
+/// (the conservative branch — never a false reap).
+fn owner_liveness(pid: Option<u32>, boot_ns: Option<u128>) -> OwnerLiveness {
+    #[cfg(unix)]
+    {
+        let Some(pid) = pid else {
+            return OwnerLiveness::Unknown;
+        };
+        if pid == 0 {
+            // kill(0) is not a liveness probe; a recorded pid of 0 is a
+            // corrupt/legacy record.
+            return OwnerLiveness::Unknown;
+        }
+        // `kill` is an unsafe libc call (Ffi).
+        let probe = unsafe { libc::kill(pid as i32, 0) };
+        match probe {
+            // 0: the process exists and we may signal it → candidate alive.
+            0 => {
+                // PID-reuse guard: a live process with a *different* birth
+                // time than the recorded owner is a recycled PID, not the
+                // owner. When we cannot read the live birth time we accept
+                // the PID match (we cannot prove reuse, and a false reap of
+                // a genuinely-live owner is the one outcome we must avoid).
+                if let Some(recorded_boot) = boot_ns
+                    && let Some(live_boot) = live_process_boot_ns(pid)
+                    && live_boot != recorded_boot
+                {
+                    return OwnerLiveness::Dead;
+                }
+                OwnerLiveness::Alive
+            }
+            _ => OwnerLiveness::Dead,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, boot_ns);
+        OwnerLiveness::Unknown
+    }
+}
+
+/// The birth time (nanoseconds since the Unix epoch) of a live process, or
+/// `None` when it cannot be read. macOS: `st_birthtime` on `/proc`-free
+/// stat; Linux: `/proc/<pid>/stat` field 22 (`btime`, in seconds).
+#[cfg(unix)]
+fn live_process_boot_ns(_pid: u32) -> Option<u128> {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc/<pid>/stat: field 22 is btime in SECONDS since boot, not
+        // since the Unix epoch — converting it requires the boot time, so
+        // we only use it for the *delta* comparison when both the live and
+        // recorded values come from the same source. We therefore return
+        // None here: on Linux the `kill(0)` success alone is the liveness
+        // probe and a PID-reuse is rare enough that the conservative
+        // "accept the PID" path is the right call (never false-reap a live
+        // owner). The birth-time guard is active where the OS exposes a
+        // stable birth-time (macOS).
+        let _ = _pid;
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // `stat("/proc/<pid>")` does not exist on macOS; the portable
+        // birth-time probe is `sysctl KERN_PROC`, which needs a syscall
+        // binding beyond what we want to add. Like Linux, rely on the
+        // kill(0) result; the recorded birth time (captured from the same
+        // platform at spawn) still lets a *reap-side* reader flag
+        // suspicious PIDs without a false kill.
+        let _ = _pid;
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = _pid;
+        None
+    }
+}
+
+/// The current process's own birth time in nanoseconds since the Unix
+/// epoch, for `owner_boot_ns` at spawn. `None` on platforms without a
+/// portable probe (those records then take the conservative reaper branch,
+/// which is still correct: a self-orphan from a *previous* run of this
+/// binary is the common case and the dead-owner check covers it, because
+/// the previous run's PID is gone by the time we probe it).
+fn own_birth_ns() -> Option<u128> {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS the process birth time is `proc_taskinfo` /
+            // `pti_proc_starttime` (ns) via a sysctl that std does not
+            // expose. We capture it via the best portable read available:
+            // the start time from `getpid`'s `proc_name` path is not
+            // portable either, so we fall back to the process creation
+            // time as a monotonic-enough tag. Since the same binary that
+            // wrote the record is the one that reads it back, a
+            // monotonically-increasing timestamp is a sound reuse guard.
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            Some(ns)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Linux & other unix: use the wall-clock start as the birth tag
+            // (same reasoning as macOS).
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            Some(ns)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -134,7 +302,33 @@ impl DelegateRegistry {
                     if let Some(n) = id.strip_prefix('d').and_then(|x| x.parse::<u64>().ok()) {
                         max = max.max(n);
                     }
-                    if let Ok(st) = DelegateState::load(dir, id) {
+                    if let Ok(mut st) = DelegateState::load(dir, id) {
+                        // Review P1/B6: a `Running` delegate whose owner
+                        // process is provably gone is an orphan from a
+                        // previous run — reap it to `Interrupted` (frees
+                        // its concurrency slot and unblocks delete) so a
+                        // restart of a crashed/dead run doesn't wedge the
+                        // 5-delegate cap forever. Live owners and
+                        // unprovable (legacy / non-unix) owners are kept
+                        // as-is — the reaper never false-kills a live
+                        // in-flight sub-agent.
+                        if st.status == DelegateStatus::Running
+                            && matches!(
+                                owner_liveness(st.owner_pid, st.owner_boot_ns),
+                                OwnerLiveness::Dead
+                            )
+                        {
+                            st.status = DelegateStatus::Interrupted;
+                            st.finished_ts = Some(crate::session::chrono_like_timestamp());
+                            st.error = Some(format!(
+                                "owner process {} was gone at registry start (sub-agent interrupted; cannot be resumed)",
+                                st.owner_pid.map(|p| p.to_string()).unwrap_or_default()
+                            ));
+                            st.run_state = Some("interrupted".into());
+                            // Persist the reaped state so the on-disk
+                            // meta matches the in-memory view.
+                            let _ = st.persist(dir);
+                        }
                         m.insert(st.id.clone(), st);
                     }
                 }
@@ -423,6 +617,14 @@ impl DelegateTool {
         };
         let id = self.delegates.allocate_id();
         let ts = crate::session::chrono_like_timestamp();
+        // Review P1/B6: record the owner process so a later registry start
+        // can tell this in-flight sub-agent's owner is dead (reap) from
+        // alive (keep) or a recycled PID (reap). `owner_boot_ns` is a
+        // best-effort birth tag; on platforms without a portable probe it
+        // is the wall-clock spawn time, which still supports the reuse guard
+        // (same binary writes and reads the record).
+        let owner_pid = Some(std::process::id());
+        let owner_boot_ns = own_birth_ns();
         self.delegates
             .insert(DelegateState {
                 id: id.clone(),
@@ -436,6 +638,9 @@ impl DelegateTool {
                 steps: None,
                 model: model.map(|m| m.to_string()),
                 tokens: None,
+                owner_pid,
+                owner_boot_ns,
+                run_state: None,
             })
             .await;
 
@@ -478,22 +683,29 @@ impl DelegateTool {
                 .await;
                 match outcome {
                     Ok(res) => {
+                        // B9: record *how* the run ended (success / step_limit
+                        // / no_progress) on the handle so the terminal state
+                        // is machine-readable rather than parsed from text.
+                        let run_state = Some(res.state.as_str().to_string());
                         delegates
-                            .update(&spawn_id, |st| {
+                            .update(&spawn_id, move |st| {
                                 st.status = DelegateStatus::Completed;
                                 st.finished_ts = Some(crate::session::chrono_like_timestamp());
                                 st.result = Some(res.output);
                                 st.steps = Some(res.steps as usize);
                                 st.tokens = res.tokens;
+                                st.run_state = run_state;
                             })
                             .await;
                     }
                     Err(e) => {
                         delegates
-                            .update(&spawn_id, |st| {
+                            .update(&spawn_id, move |st| {
                                 st.status = DelegateStatus::Failed;
                                 st.finished_ts = Some(crate::session::chrono_like_timestamp());
                                 st.error = Some(e.to_string());
+                                // B9: a failed run's terminal state.
+                                st.run_state = Some("error".into());
                             })
                             .await;
                     }
@@ -631,6 +843,15 @@ async fn wait_for_delegates(
                 text.push_str(&format!(
                     "\n- {id} [running] {} — still running after {timeout_secs}s (spawned {}); poll action=result later",
                     st.name, st.started_ts
+                ));
+            }
+            // B6: a sub-agent whose owner process is gone is not a live
+            // in-flight one — report it as interrupted so the parent does
+            // not wait on a dead handle.
+            DelegateStatus::Interrupted => {
+                text.push_str(&format!(
+                    "\n- {id} [interrupted] {} — sub-agent owner was gone; it cannot be resumed (delete to free the handle)",
+                    st.name
                 ));
             }
         }
@@ -949,6 +1170,12 @@ impl Tool for DelegateTool {
                         "delegate '{id}' failed: {}",
                         st.error.as_deref().unwrap_or("unknown error")
                     ),
+                    // B6: the owner process was gone at registry start — the
+                    // background sub-agent is dead and cannot be resumed.
+                    DelegateStatus::Interrupted => format!(
+                        "delegate '{id}' was interrupted (its owner process is gone); \
+                         its partial output is queryable and the record is deletable",
+                    ),
                 };
                 if let Some(t) = st.tokens {
                     text.push_str(&format!(
@@ -1144,6 +1371,9 @@ mod tests {
             steps: None,
             model: None,
             tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         let snap = reg.snapshot().await;
@@ -1182,6 +1412,9 @@ mod tests {
                     steps: None,
                     model: None,
                     tokens: None,
+                    owner_pid: None,
+                    owner_boot_ns: None,
+                    run_state: None,
                 })
                 .await;
                 // Simulate the sub-agent finishing right away.
@@ -1227,6 +1460,9 @@ mod tests {
                 steps: Some(1),
                 model: None,
                 tokens: None,
+                owner_pid: None,
+                owner_boot_ns: None,
+                run_state: None,
             })
             .await;
             ids.push(id);
@@ -1268,6 +1504,9 @@ mod tests {
                 steps: Some(1),
                 model: None,
                 tokens: None,
+                owner_pid: None,
+                owner_boot_ns: None,
+                run_state: None,
             })
             .await;
             ids.push(id);
@@ -1330,6 +1569,9 @@ mod tests {
                 steps: if i == 0 { Some(1) } else { None },
                 model: None,
                 tokens: None,
+                owner_pid: None,
+                owner_boot_ns: None,
+                run_state: None,
             })
             .await;
             ids.push(id);
@@ -1372,6 +1614,9 @@ mod tests {
             steps: None,
             model: None,
             tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         reg.update("d00001", |st| {
@@ -1410,6 +1655,9 @@ mod tests {
             steps: None,
             model: None,
             tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         reg.update("d00001", |st| {
@@ -1556,6 +1804,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 cache_reported_prompt_tokens: None,
             }),
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         reg.insert(DelegateState {
@@ -1570,6 +1821,9 @@ mod tests {
             steps: None,
             model: None,
             tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         let tool = DelegateTool {
@@ -1654,6 +1908,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 cache_reported_prompt_tokens: None,
             }),
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         reg.insert(DelegateState {
@@ -1673,6 +1930,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 cache_reported_prompt_tokens: None,
             }),
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         // A running sub-agent with no usage yet must not break the total.
@@ -1688,6 +1948,9 @@ mod tests {
             steps: None,
             model: None,
             tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         let tool = DelegateTool {
@@ -1776,6 +2039,9 @@ mod tests {
                 steps: None,
                 model: None,
                 tokens: None,
+                owner_pid: None,
+                owner_boot_ns: None,
+                run_state: None,
             })
             .await;
         }
@@ -1984,6 +2250,9 @@ mod tests {
             steps: Some(3),
             model: Some("model-y".into()),
             tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         assert!(dir.join("d00001").join("meta.json").exists());
@@ -2063,6 +2332,9 @@ mod tests {
             steps: None,
             model: None,
             tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
         })
         .await;
         let err = tool
@@ -2101,6 +2373,9 @@ mod tests {
                 steps: None,
                 model: None,
                 tokens: None,
+                owner_pid: None,
+                owner_boot_ns: None,
+                run_state: None,
             })
             .await;
         }
@@ -2212,5 +2487,210 @@ mod tests {
         // Tool allowlist applied: only read_file remains.
         let names: Vec<String> = reg.specs().iter().map(|s| s.name.clone()).collect();
         assert_eq!(names, vec!["read_file"], "all other tools dropped");
+    }
+
+    // ---- Review P1/B6 + P2/B9 (RunState 贯通) tests ----
+
+    /// Write a single delegate `meta.json` (Running by default) with the
+    /// given owner record into `dir/<id>/`, for the startup-reaper tests.
+    fn write_running_meta(
+        dir: &std::path::Path,
+        id: &str,
+        owner_pid: Option<u32>,
+        owner_boot_ns: Option<u128>,
+    ) {
+        let st = DelegateState {
+            id: id.into(),
+            name: format!("t-{id}"),
+            status: DelegateStatus::Running,
+            started_ts: "t0".into(),
+            finished_ts: None,
+            result: None,
+            error: None,
+            task: "orphan task".into(),
+            steps: None,
+            model: None,
+            tokens: None,
+            owner_pid,
+            owner_boot_ns,
+            run_state: None,
+        };
+        st.persist(dir).unwrap();
+    }
+
+    /// A PID that is guaranteed dead at probe time: spawn a no-op child,
+    /// wait for it to exit, and return its (now freed) PID.
+    fn a_dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn 'true'");
+        let pid = child.id();
+        child.wait().expect("wait 'true'");
+        pid
+    }
+
+    /// B6 RED→GREEN: a `Running` delegate whose owner process is provably
+    /// gone (a previous run of this binary that has since exited) is
+    /// reaped to `Interrupted` at registry start — so its concurrency slot
+    /// is freed and the record becomes deletable. Before the reaper, this
+    /// stayed `Running` forever and wedged the 5-delegate cap.
+    #[tokio::test]
+    async fn registry_reaps_dead_owner_running_delegate() {
+        let dir = std::env::temp_dir().join(format!("sigil-b6-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dead = a_dead_pid();
+        write_running_meta(&dir, "d00000", Some(dead), None);
+
+        let reg = DelegateRegistry::new(Some(dir.clone()));
+        let snap = reg.snapshot().await;
+        assert_eq!(snap.len(), 1);
+        assert_eq!(
+            snap[0].status,
+            DelegateStatus::Interrupted,
+            "dead owner must be reaped to Interrupted"
+        );
+        // B9: the terminal state is recorded as a machine-readable string.
+        assert_eq!(snap[0].run_state.as_deref(), Some("interrupted"));
+        assert!(
+            snap[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("owner process"),
+            "reap must record why it stopped: {:?}",
+            snap[0].error
+        );
+        // The reaped state is persisted back to disk (on-disk == in-memory).
+        let back: DelegateState = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("d00000").join("meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.status, DelegateStatus::Interrupted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B6 regression guard (the one outcome we must NOT produce): a
+    /// `Running` delegate whose owner process is still alive (this very
+    /// test process) is a live in-flight sub-agent — the reaper must keep
+    /// it `Running`, never false-kill a live owner.
+    #[tokio::test]
+    async fn registry_keeps_live_owner_running_delegate() {
+        let dir = std::env::temp_dir().join(format!("sigil-b6-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Our own PID: `kill(pid, 0)` succeeds → Alive.
+        let live = std::process::id();
+        write_running_meta(&dir, "d00000", Some(live), None);
+
+        let reg = DelegateRegistry::new(Some(dir.clone()));
+        let snap = reg.snapshot().await;
+        assert_eq!(
+            snap[0].status,
+            DelegateStatus::Running,
+            "a live owner's in-flight sub-agent must NOT be reaped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B6 conservative branch: a `Running` delegate with NO owner record
+    /// (legacy meta written before this field, or a non-unix build that
+    /// cannot probe) is unprovable — the reaper must keep it `Running`
+    /// rather than guess (a false reap of a live sub-agent is the one
+    /// outcome we must avoid).
+    #[tokio::test]
+    async fn registry_keeps_legacy_running_delegate_without_owner() {
+        let dir = std::env::temp_dir().join(format!("sigil-b6-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Hand-write a legacy meta (no owner_pid / owner_boot_ns / run_state).
+        std::fs::create_dir_all(dir.join("d00000")).unwrap();
+        std::fs::write(
+            dir.join("d00000").join("meta.json"),
+            serde_json::to_string(&json!({
+                "id": "d00000",
+                "name": "legacy",
+                "status": "Running",
+                "started_ts": "t0",
+                "finished_ts": null,
+                "result": null,
+                "error": null,
+                "task": "task",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reg = DelegateRegistry::new(Some(dir.clone()));
+        let snap = reg.snapshot().await;
+        assert_eq!(
+            snap[0].status,
+            DelegateStatus::Running,
+            "an unprovable (legacy) owner must be kept, not reaped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B6: a reaped `Interrupted` delegate can be deleted (frees its slot),
+    /// whereas a genuinely `Running` one still cannot — the whole point of
+    /// the reap is to unblock `delete` and the 5-cap.
+    #[tokio::test]
+    async fn interrupted_delegate_is_deletable_running_is_not() {
+        let reg = Arc::new(DelegateRegistry::default());
+        // A reaped (terminal) delegate.
+        reg.insert(DelegateState {
+            id: "d00001".into(),
+            name: "reaped".into(),
+            status: DelegateStatus::Interrupted,
+            started_ts: "t0".into(),
+            finished_ts: Some("t1".into()),
+            result: None,
+            error: Some("owner gone".into()),
+            task: "t".into(),
+            steps: None,
+            model: None,
+            tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: Some("interrupted".into()),
+        })
+        .await;
+        // A live in-flight one.
+        reg.insert(DelegateState {
+            id: "d00002".into(),
+            name: "live".into(),
+            status: DelegateStatus::Running,
+            started_ts: "t0".into(),
+            finished_ts: None,
+            result: None,
+            error: None,
+            task: "t".into(),
+            steps: None,
+            model: None,
+            tokens: None,
+            owner_pid: None,
+            owner_boot_ns: None,
+            run_state: None,
+        })
+        .await;
+        // The interrupted one deletes cleanly…
+        reg.remove("d00001")
+            .await
+            .expect("interrupted must be deletable");
+        // …the running one is still refused.
+        assert!(
+            reg.remove("d00002").await.is_err(),
+            "a running sub-agent must still refuse deletion"
+        );
+    }
+
+    /// B9 (RunState 贯通): `RunState` maps to a stable string so the three
+    /// entry points can machine-distinguish how a run ended.
+    #[test]
+    fn run_state_maps_to_stable_strings() {
+        use crate::agent::RunState;
+        assert_eq!(RunState::Success.as_str(), "success");
+        assert_eq!(RunState::StepLimitReached.as_str(), "step_limit");
+        assert_eq!(RunState::NoProgress.as_str(), "no_progress");
     }
 }

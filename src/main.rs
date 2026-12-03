@@ -570,13 +570,25 @@ async fn main() -> Result<()> {
             }
             // Machine-readable per-run stats on stderr (benchmark drivers
             // capture stderr; humans never see it in streaming mode).
+            // B9 (RunState 贯通): `stop_reason` is the run's terminal state
+            // (success / step_limit / no_progress) so the three entry
+            // points (CLI / ACP / pipe) machine-distinguish how a run ended
+            // instead of parsing natural-language text.
             if let Some(u) = &result.tokens {
                 eprintln!(
-                    "[stats] steps={} prompt_tokens={} completion_tokens={} prompt_cache_hit_tokens={}",
-                    result.steps, u.prompt_tokens, u.completion_tokens, u.prompt_cache_hit_tokens
+                    "[stats] steps={} prompt_tokens={} completion_tokens={} prompt_cache_hit_tokens={} stop_reason={}",
+                    result.steps,
+                    u.prompt_tokens,
+                    u.completion_tokens,
+                    u.prompt_cache_hit_tokens,
+                    result.state.as_str()
                 );
             } else {
-                eprintln!("[stats] steps={} tokens=unreported", result.steps);
+                eprintln!(
+                    "[stats] steps={} tokens=unreported stop_reason={}",
+                    result.steps,
+                    result.state.as_str()
+                );
             }
             Ok(())
         }

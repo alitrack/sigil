@@ -588,9 +588,20 @@ pub async fn serve(
             let provider = provider.clone();
             let transcripts = transcripts_shared.clone();
             async move {
-                let res =
-                    run_session_turn(provider.as_ref(), &mut tools, &config, &history, &prompt)
-                        .await;
+                // B1: on a mid-turn provider failure, advance the session's
+                // transcript to the (pairing-repaired) partial so the next
+                // turn remembers the tools that already ran instead of
+                // re-running them.
+                let mut partial: Option<crate::agent::RunFailure> = None;
+                let res = run_session_turn(
+                    provider.as_ref(),
+                    &mut tools,
+                    &config,
+                    &history,
+                    &prompt,
+                    &mut partial,
+                )
+                .await;
                 match res {
                     Ok(r) => {
                         transcripts
@@ -599,7 +610,23 @@ pub async fn serve(
                             .insert(session_id.clone(), r.messages.clone());
                         Ok((r.output, r.messages))
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        if let Some(f) = partial {
+                            let cur = transcripts
+                                .lock()
+                                .unwrap()
+                                .get(&session_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            if f.messages.len() > cur.len() {
+                                transcripts
+                                    .lock()
+                                    .unwrap()
+                                    .insert(session_id.clone(), f.messages);
+                            }
+                        }
+                        Err(e)
+                    }
                 }
             }
             .boxed()

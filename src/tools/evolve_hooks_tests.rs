@@ -372,6 +372,7 @@ async fn self_evolution_loop_hook_goes_live_same_session() {
         &[crate::llm::ChatMessage::user("evolve")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("self-evolution turn succeeds");

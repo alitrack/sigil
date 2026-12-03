@@ -310,6 +310,7 @@ pub async fn run_session_turn(
     config: &AgentConfig,
     history: &[ChatMessage],
     user_prompt: &str,
+    partial: &mut Option<RunFailure>,
 ) -> Result<RunResult> {
     let mut messages: Vec<ChatMessage> = history.to_vec();
     if !messages.iter().any(|m| matches!(m.role, Role::System)) {
@@ -319,7 +320,11 @@ pub async fn run_session_turn(
         );
     }
     messages.push(ChatMessage::user(user_prompt));
-    run_messages(provider, tools, config, &messages, None, None).await
+    // B1: the partial transcript is carried out through `partial` on a
+    // mid-turn failure, so an ACP session can advance its per-session
+    // transcript to the (pairing-repaired) point where the failure hit
+    // instead of re-running work that already happened.
+    run_messages(provider, tools, config, &messages, None, None, partial).await
 }
 
 /// Outcome state of an agent loop run.
@@ -358,6 +363,86 @@ pub struct RunResult {
     pub tokens: Option<TokenUsage>,
     /// Final transcript (system + history) — see struct docs.
     pub messages: Vec<ChatMessage>,
+}
+
+/// A run that ended by a provider failure *after it had already made
+/// progress*. Carried out of `run_messages` through the `partial`
+/// out-parameter (the `Result`'s error type stays `anyhow::Error`, so a
+/// caller that does not care about the transcript just passes `&mut None`).
+///
+/// B1 (review P1): a provider 4xx/5xx mid-turn used to discard every
+/// tool the loop had *already executed* — the loop's transcript lived in a
+/// local `messages` that only a successful return carried out. Callers
+/// (REPL / daemon / ACP / pipe) that continued with the stale transcript
+/// lost the record of those side effects; the model then re-explored or
+/// re-wrote things it had already done.
+///
+/// `messages` is the transcript at the moment of failure: the original
+/// history plus every completed assistant + tool_result round, repaired so
+/// no `tool` result is orphaned from its assistant tool-call message (the
+/// next request would otherwise be rejected for unpaired calls). It is a
+/// *record* of what happened, not a directive: the caller must never
+/// replay the executed tools from it.
+#[derive(Debug)]
+pub struct RunFailure {
+    /// Partial transcript, pairing-repaired and ready to be fed back into
+    /// the next request (see `repair_partial_transcript`).
+    pub messages: Vec<ChatMessage>,
+    /// How many loop iterations were consumed before the failure.
+    pub steps: u32,
+}
+
+/// Trim a transcript at the moment of a mid-turn failure so it is safe to
+/// feed back into the next request.
+///
+/// The loop appends the assistant tool-call message *before* executing the
+/// tools, so a failure mid-round can leave the transcript ending in an
+/// assistant message whose calls have no (or not-yet) paired tool results.
+/// [`crate::agent::invariant::check_tool_pairing`] would reject that on the
+/// next request, and OpenAI rejects an assistant `tool_calls` block whose
+/// results are missing anyway. The only way to make such a transcript
+/// re-requestable is to drop the trailing unpaired round — the *results* that
+/// were already produced stay (they are valid `tool` messages); the
+/// unresolvable assistant call message that would dangle is trimmed. A
+/// transcript that was already paired (a failure at a request boundary) is
+/// returned unchanged.
+pub fn repair_partial_transcript(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    if crate::agent::invariant::check_tool_pairing(messages).is_ok() {
+        return messages.to_vec();
+    }
+    // Walk back to the nearest assistant-with-tool-calls message: it starts
+    // the incomplete round, so everything from it onward is dropped.
+    let start = messages
+        .iter()
+        .rposition(|m| m.tool_calls.is_some())
+        .unwrap_or(messages.len());
+    let mut out: Vec<ChatMessage> = messages[..start].to_vec();
+    // Belt and braces: the retained prefix must be re-requestable. If it
+    // still has an unpaired call (e.g. a failure inside the pairing check
+    // itself), trim to the last safe turn rather than hand the caller a
+    // transcript the provider would reject.
+    if crate::agent::invariant::check_tool_pairing(&out).is_err() {
+        out.truncate(out.len().saturating_sub(1));
+    }
+    out
+}
+
+/// Populate the `partial` out-param with a [`RunFailure`] (the pairing-
+/// repaired transcript + the step the failure hit) and return the SAME
+/// `err`, so the caller's `Result<RunResult>` surfaces the failure text
+/// exactly as it was raised. The partial is a *record* of progress, not a
+/// duplicate of the error.
+fn fail_with_partial(
+    partial: &mut Option<RunFailure>,
+    messages: &[ChatMessage],
+    step: u32,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    *partial = Some(RunFailure {
+        messages: repair_partial_transcript(messages),
+        steps: step,
+    });
+    err
 }
 
 /// Fold one completion's usage into the running total (None-safe).
@@ -446,6 +531,10 @@ pub fn messages_for_turn(history: &[ChatMessage], system: String) -> Vec<ChatMes
 /// The core agent loop over a pre-built message list
 /// (system prompt + any prior turns + the new user message). The REPL
 /// uses this to keep true multi-turn context across turns and sessions.
+/// `partial` receives the [`RunFailure`] (partial transcript + usage +
+/// steps) whenever the run ends by a provider failure, and is left untouched
+/// on success. Pass `&mut None` to opt out — the `Result` error still
+/// carries the failure text, only the transcript is dropped.
 pub async fn run_messages(
     provider: &dyn LlmProvider,
     tools: &mut ToolRegistry,
@@ -453,6 +542,7 @@ pub async fn run_messages(
     messages: &[ChatMessage],
     approver: Option<&Approver>,
     stream_cb: Option<&StreamCb>,
+    partial: &mut Option<RunFailure>,
 ) -> Result<RunResult> {
     let mut messages = messages.to_vec();
 
@@ -557,11 +647,18 @@ pub async fn run_messages(
                 Ok(block)
             };
             let block = if let Some(dir) = &config.goals_dir {
-                let (block, updated) = crate::goals::update_goals(dir, account)?;
-                *g = updated;
-                block
+                match crate::goals::update_goals(dir, account) {
+                    Ok((b, u)) => {
+                        *g = u;
+                        b
+                    }
+                    Err(e) => return Err(fail_with_partial(partial, &messages, step, e)),
+                }
             } else {
-                account(&mut g)?
+                match account(&mut g) {
+                    Ok(b) => b,
+                    Err(e) => return Err(fail_with_partial(partial, &messages, step, e)),
+                }
             };
             messages.retain(|m| {
                 !(m.role == Role::System && m.content.starts_with(crate::goals::GOALS_MARKER))
@@ -616,16 +713,29 @@ pub async fn run_messages(
         step += 1;
 
         // P-A hook: on_turn_start can inject context at the top of
-        // each turn (returned string becomes a system message).
-        if let Some(hooks) = &config.hooks
-            && let Some(text) = hooks
+        // each turn (returned string becomes a system message). A hook
+        // that errors is fatal (a hook can veto a turn), so the failure
+        // ends the run — but like every mid-turn failure it carries the
+        // partial transcript out (B1) rather than dropping it.
+        if let Some(hooks) = &config.hooks {
+            match hooks
                 .run(
                     "on_turn_start",
                     serde_json::json!({ "step": step, "model": config.model }),
                 )
-                .await?
-        {
-            messages.push(ChatMessage::system(text));
+                .await
+            {
+                Ok(Some(text)) => messages.push(ChatMessage::system(text)),
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(fail_with_partial(
+                        partial,
+                        &messages,
+                        step,
+                        e.context("on_turn_start hook"),
+                    ));
+                }
+            }
         }
 
         messages = prompt_budget.compact(
@@ -665,9 +775,14 @@ pub async fn run_messages(
                 });
             }
         }
-        crate::agent::invariant::check_tool_pairing(&messages).map_err(|v| {
-            anyhow::anyhow!("会话一致性校验失败（Model-visible means logged）：{v}")
-        })?;
+        if let Err(v) = crate::agent::invariant::check_tool_pairing(&messages) {
+            return Err(fail_with_partial(
+                partial,
+                &messages,
+                step,
+                anyhow::anyhow!("会话一致性校验失败（Model-visible means logged）：{v}"),
+            ));
+        }
 
         let mut req = ChatRequest {
             model: config.model.clone(),
@@ -718,15 +833,39 @@ pub async fn run_messages(
                         temperature: None,
                         reasoning_effort: config.reasoning_effort.clone(),
                     };
-                    provider
-                        .chat_stream(req.clone())
-                        .await
-                        .context("starting completion (after compaction)")?
+                    // Retry the compacted request. Success value-returns the
+                    // live stream (the run continues with the compacted
+                    // transcript — the old code dropped this stream and fell
+                    // through to a spurious error); failure ends the turn and
+                    // carries the partial transcript out (B1).
+                    match provider.chat_stream(req.clone()).await {
+                        Ok(s) => s,
+                        Err(retry_err) => {
+                            return Err(fail_with_partial(
+                                partial,
+                                &messages,
+                                step,
+                                retry_err.context("starting completion (after compaction)"),
+                            ));
+                        }
+                    }
                 } else {
-                    return Err(e).context("starting completion");
+                    return Err(fail_with_partial(
+                        partial,
+                        &messages,
+                        step,
+                        e.context("starting completion"),
+                    ));
                 }
             }
-            Err(e) => return Err(e).context("starting completion"),
+            Err(e) => {
+                return Err(fail_with_partial(
+                    partial,
+                    &messages,
+                    step,
+                    e.context("starting completion"),
+                ));
+            }
         };
 
         let mut request_usage = None;
@@ -800,13 +939,23 @@ pub async fn run_messages(
                     match provider.chat_stream(req.clone()).await {
                         Ok(s) => stream = s,
                         Err(e2) => {
-                            return Err(e2).context("starting completion (after mid-stream retry)");
+                            return Err(fail_with_partial(
+                                partial,
+                                &messages,
+                                step,
+                                e2.context("starting completion (after mid-stream retry)"),
+                            ));
                         }
                     }
                 }
                 Some(e) => {
                     log_request_usage(config, "stream failed", request_usage);
-                    return Err(e).context("reading stream");
+                    return Err(fail_with_partial(
+                        partial,
+                        &messages,
+                        step,
+                        e.context("reading stream"),
+                    ));
                 }
             }
         }
@@ -841,7 +990,14 @@ pub async fn run_messages(
                                 "  warning: tool-call replay failed transiently ({e:#}); retrying once"
                             );
                         }
-                        Err(e) => return Err(e).context("replaying completion for tool calls"),
+                        Err(e) => {
+                            return Err(fail_with_partial(
+                                partial,
+                                &messages,
+                                step,
+                                e.context("replaying completion for tool calls"),
+                            ));
+                        }
                     }
                 };
                 tool_calls = c.tool_calls.clone();
@@ -944,7 +1100,11 @@ pub async fn run_messages(
             // itself and silently skipped four of the five controls.
             let gate = ToolGate::new(&*tools, &breaker, Some(config), approver);
             for call in &tool_calls {
-                match gate.gate(call).await? {
+                let verdict = match gate.gate(call).await {
+                    Err(e) => return Err(fail_with_partial(partial, &messages, step, e)),
+                    Ok(v) => v,
+                };
+                match verdict {
                     GateVerdict::Run => {
                         executables.push(plans.len());
                         plans.push(Plan {
@@ -986,7 +1146,17 @@ pub async fn run_messages(
                             .unwrap_or_else(|| "error: tool produced no result".into()),
                     ),
                 };
-                let msg = gate.observe(&plan.call, ran, raw).await?;
+                let msg = match gate.observe(&plan.call, ran, raw).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Err(fail_with_partial(
+                            partial,
+                            &messages,
+                            step,
+                            e.context("observing tool result"),
+                        ));
+                    }
+                };
                 round_receipts.push((
                     plan.call.name.clone(),
                     ran && !msg.starts_with("error:"),

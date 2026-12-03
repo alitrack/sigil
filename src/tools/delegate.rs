@@ -473,6 +473,7 @@ impl DelegateTool {
                     &messages,
                     None,
                     None,
+                    &mut None,
                 )
                 .await;
                 match outcome {

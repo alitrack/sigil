@@ -148,9 +148,17 @@ async fn no_progress_stops_the_run_and_wraps_up() {
     let mut tools = crate::tools::ToolRegistry::new();
     tools.register(std::sync::Arc::new(SameResultTool));
     let msgs = vec![ChatMessage::user("do the thing")];
-    let out = run_messages(&provider, &mut tools, &config(0), &msgs, None, None)
-        .await
-        .unwrap();
+    let out = run_messages(
+        &provider,
+        &mut tools,
+        &config(0),
+        &msgs,
+        None,
+        None,
+        &mut None,
+    )
+    .await
+    .unwrap();
     assert_eq!(out.state, RunState::NoProgress, "{:?}", out.state);
     // Bounded: the run stopped instead of running forever.
     assert!(out.steps <= 5, "steps={}", out.steps);
@@ -166,9 +174,17 @@ async fn first_frame_draft_is_the_floor_when_the_loop_cannot_finish() {
     let mut tools = crate::tools::ToolRegistry::new();
     tools.register(std::sync::Arc::new(SameResultTool));
     let msgs = vec![ChatMessage::user("do the thing")];
-    let out = run_messages(&provider, &mut tools, &config(3), &msgs, None, None)
-        .await
-        .unwrap();
+    let out = run_messages(
+        &provider,
+        &mut tools,
+        &config(3),
+        &msgs,
+        None,
+        None,
+        &mut None,
+    )
+    .await
+    .unwrap();
     // The draft was taken up front and is what the caller got back.
     assert_eq!(out.output, "DRAFT");
 }
@@ -181,9 +197,17 @@ async fn an_empty_draft_does_not_replace_a_real_answer() {
     };
     let mut tools = crate::tools::ToolRegistry::new();
     let msgs = vec![ChatMessage::user("say something")];
-    let out = run_messages(&provider, &mut tools, &config(0), &msgs, None, None)
-        .await
-        .unwrap();
+    let out = run_messages(
+        &provider,
+        &mut tools,
+        &config(0),
+        &msgs,
+        None,
+        None,
+        &mut None,
+    )
+    .await
+    .unwrap();
     assert_eq!(out.output, "the real answer");
     assert_eq!(out.state, RunState::Success);
 }

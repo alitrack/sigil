@@ -233,6 +233,7 @@ async fn usage_after_finish_reason_is_collected_once() {
         &[ChatMessage::system("base"), ChatMessage::user("task")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -288,6 +289,7 @@ async fn cache_diagnostics_never_generate_an_extra_completion() {
         &[ChatMessage::system("base"), ChatMessage::user("task")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -330,6 +332,7 @@ async fn an_empty_answer_run_never_returns_empty_output() {
         &[ChatMessage::system("base"), ChatMessage::user("task")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -460,6 +463,7 @@ async fn appended_tool_output_is_budgeted_after_reported_usage() {
         &history,
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -523,7 +527,7 @@ async fn reactive_compaction_retries_after_context_error() {
         msgs.push(ChatMessage::user(format!("user-{i}")));
         msgs.push(ChatMessage::assistant(format!("assistant-{i}")));
     }
-    let answer = run_messages(&provider, &mut tools, &config, &msgs, None, None)
+    let answer = run_messages(&provider, &mut tools, &config, &msgs, None, None, &mut None)
         .await
         .expect("compaction retry succeeds");
     assert_eq!(answer.output, "AFTER-RETRY");
@@ -627,6 +631,7 @@ async fn planning_interval_injects_checkpoints() {
         &[ChatMessage::user("do the multi-step task")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -715,6 +720,7 @@ async fn parallel_tool_calls_execute_concurrently_and_keep_order() {
         &[ChatMessage::user("run both tools")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -758,6 +764,7 @@ async fn session_sink_emits_tool_call_and_result_events() {
         &[ChatMessage::user("run both tools")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -813,6 +820,7 @@ async fn session_sink_emits_tool_call_and_result_events() {
         &[ChatMessage::user("run both tools")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -927,6 +935,7 @@ async fn on_tool_result_hook_rewrites_tool_output() {
         &[ChatMessage::user("run echo")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -1029,6 +1038,7 @@ async fn on_turn_start_hook_injects_system_message() {
         &[ChatMessage::user("run echo")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -1134,6 +1144,7 @@ async fn on_pre_tool_hook_vetoes_tool_call() {
         &[ChatMessage::user("run echo")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -1213,6 +1224,7 @@ async fn on_done_hook_observes_final_answer() {
         &[ChatMessage::user("answer")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -1385,6 +1397,7 @@ async fn run_messages_injects_system_prompt_when_missing() {
         &[ChatMessage::user("hello")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("turn succeeds");
@@ -1414,6 +1427,7 @@ async fn parallel_tool_calls_survive_unknown_tool() {
         &[ChatMessage::user("do the thing")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("unknown tool must not abort the turn");
@@ -1483,6 +1497,7 @@ async fn step_limit_returns_wrap_up_summary_not_error() {
         &[ChatMessage::user("keep going")],
         None,
         None,
+        &mut None,
     )
     .await
     .expect("step limit is a normal result, not an error");
@@ -1736,6 +1751,7 @@ async fn transient_mid_stream_failure_gets_one_retry() {
         &[ChatMessage::user("q")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -1759,6 +1775,7 @@ async fn empty_response_gets_one_bounded_retry() {
         &[ChatMessage::user("q")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -1832,12 +1849,13 @@ async fn next_turn_request_retains_tool_results_and_compaction() {
         &[ChatMessage::user("read")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
     let mut next = messages_for_turn(&first.messages, "fresh harness".into());
     next.push(ChatMessage::user("follow up"));
-    run_messages(&provider, &mut tools, &config, &next, None, None)
+    run_messages(&provider, &mut tools, &config, &next, None, None, &mut None)
         .await
         .unwrap();
     {
@@ -1867,13 +1885,15 @@ async fn next_turn_request_retains_tool_results_and_compaction() {
         history.push(ChatMessage::user(format!("old-{index}")));
         history.push(ChatMessage::assistant("reply"));
     }
-    let first = run_messages(&provider, &mut tools, &config, &history, None, None)
-        .await
-        .unwrap();
+    let first = run_messages(
+        &provider, &mut tools, &config, &history, None, None, &mut None,
+    )
+    .await
+    .unwrap();
     assert!(first.messages.len() <= 7);
     let mut next = messages_for_turn(&first.messages, "fresh harness".into());
     next.push(ChatMessage::user("continue"));
-    run_messages(&provider, &mut tools, &config, &next, None, None)
+    run_messages(&provider, &mut tools, &config, &next, None, None, &mut None)
         .await
         .unwrap();
     let requests = provider.requests.lock().unwrap();
@@ -1928,6 +1948,7 @@ async fn goal_budget_is_persisted_and_one_turn_goal_is_visible() {
         &[ChatMessage::user("q")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -1953,6 +1974,7 @@ async fn goal_budget_is_persisted_and_one_turn_goal_is_visible() {
         &[ChatMessage::user("after restart")],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -1998,6 +2020,7 @@ async fn partial_budget_usage_survives_restart() {
             &[ChatMessage::user("q")],
             None,
             None,
+            &mut None,
         )
         .await
         .unwrap();
@@ -2025,6 +2048,7 @@ async fn paused_goals_remove_prior_injection() {
         ],
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();
@@ -2056,7 +2080,7 @@ async fn success_exits_log_assistant_and_turn_end_via_sink() {
     let msgs = vec![ChatMessage::user("q")];
 
     // Plain final-answer exit.
-    let out = run_messages(&provider, &mut tools, &config, &msgs, None, None)
+    let out = run_messages(&provider, &mut tools, &config, &msgs, None, None, &mut None)
         .await
         .unwrap();
     assert_eq!(out.output, "the answer");
@@ -2155,6 +2179,7 @@ async fn success_exits_log_assistant_and_turn_end_via_sink() {
         &msgs,
         None,
         None,
+        &mut None,
     )
     .await
     .unwrap();

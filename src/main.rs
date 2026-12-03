@@ -552,6 +552,7 @@ async fn main() -> Result<()> {
                 &run_msgs,
                 None,
                 Some(&stream_cb),
+                &mut None,
             )
             .await
             .context("agent turn failed")?;

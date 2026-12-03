@@ -289,6 +289,7 @@ pub async fn run(
         // the accumulated conversation (multi-turn context).
         messages = crate::agent::messages_for_turn(&messages, config.system_prompt_for(line));
         messages.push(crate::llm::ChatMessage::user(line));
+        let mut partial: Option<crate::agent::RunFailure> = None;
         let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let streamed_for_cb = streamed.clone();
         let stream_cb = move |delta: Option<&str>| {
@@ -314,12 +315,28 @@ pub async fn run(
             &messages,
             Some(&approver),
             Some(&stream_cb),
+            &mut partial,
         )
         .await
         {
             Ok(r) => r,
             Err(e) => {
-                let msg = crate::ui::RED.paint(&format!("✗ error: {e}"), &stderr);
+                // B1: if the run failed *after* executing tools, keep the
+                // partial transcript (pairing-repaired) so the next turn
+                // remembers what was already done instead of re-running it.
+                let failed_step = if let Some(f) = partial.take()
+                    && f.messages.len() > messages.len()
+                {
+                    messages = f.messages;
+                    Some(f.steps)
+                } else {
+                    None
+                };
+                let suffix = match failed_step {
+                    Some(steps) => format!(" (failed at step {steps}; partial transcript kept)"),
+                    None => String::new(),
+                };
+                let msg = crate::ui::RED.paint(&format!("✗ error: {e}{suffix}"), &stderr);
                 eprintln!("{msg}");
                 continue;
             }

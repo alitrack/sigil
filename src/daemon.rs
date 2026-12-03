@@ -229,6 +229,7 @@ pub async fn serve(
                     &run_msgs,
                     None,
                     None,
+                    &mut None,
                 )
                 .await
                 {
@@ -521,6 +522,7 @@ async fn handle_connection(
                         }
                     })
                 };
+                let mut partial: Option<crate::agent::RunFailure> = None;
                 let result = run_messages(
                     provider.as_ref(),
                     &mut tools,
@@ -528,6 +530,7 @@ async fn handle_connection(
                     &run_msgs,
                     Some(&approver),
                     Some(&stream_cb),
+                    &mut partial,
                 )
                 .await;
                 eprintln!(
@@ -561,9 +564,18 @@ async fn handle_connection(
                         ));
                     }
                     Err(e) => {
+                        // B1: if the turn failed after executing tools, advance
+                        // the session transcript to the pairing-repaired partial
+                        // so the next turn remembers what was already done.
+                        if let Some(f) = partial.take() {
+                            let mut cur = session.messages.lock().await;
+                            if f.messages.len() > cur.len() {
+                                *cur = f.messages;
+                            }
+                        }
                         let _ = tx.send(format!(
                             "{}\n",
-                            json!({"type": "error", "text": format!("{e:#}")})
+                            json!({ "type": "error", "text": format!("{e:#}") })
                         ));
                     }
                 }
@@ -615,6 +627,7 @@ async fn handle_connection(
                     &sq_msgs,
                     None,
                     Some(&stream_cb),
+                    &mut None,
                 )
                 .await
                 {

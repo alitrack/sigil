@@ -974,7 +974,7 @@ pub async fn run_messages(
             let mut results_by_plan: std::collections::HashMap<usize, String> =
                 executed.into_iter().collect();
 
-            let mut round_receipts: Vec<(String, bool, String)> = Vec::new();
+            let mut round_receipts: Vec<(String, bool, String, serde_json::Value)> = Vec::new();
             for (i, plan) in plans.into_iter().enumerate() {
                 let blocked = plan.blocked.clone();
                 let (ran, raw) = match blocked {
@@ -991,6 +991,11 @@ pub async fn run_messages(
                     plan.call.name.clone(),
                     ran && !msg.starts_with("error:"),
                     msg.clone(),
+                    // The arguments make two otherwise-identical receipts
+                    // distinguishable (review P1/B2): a repeat is a repeat only
+                    // when the model issued the same call, not merely the same
+                    // tool with the same (empty) output.
+                    plan.call.arguments.clone(),
                 ));
                 messages.push(ChatMessage::tool_result(msg, plan.call.id));
             }

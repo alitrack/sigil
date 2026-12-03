@@ -67,15 +67,29 @@ pub fn no_progress_limit() -> u32 {
 /// round, wrap up on the 3rd.
 pub const DEFAULT_NO_PROGRESS_LIMIT: u32 = 2;
 
-/// Stable signature of one executed tool round: the ordered `(name, ok,
-/// output)` triples. Two rounds with the same signature achieved the same
-/// thing, whatever the model thinks it is doing.
-pub fn progress_signature(receipts: &[(String, bool, String)]) -> u64 {
+/// Stable signature of one executed tool round: the ordered
+/// `(name, ok, output, arguments)` tuples.
+///
+/// The `arguments` term is what makes two *different* operations with
+/// identical (empty) receipts distinguishable. A `bash` call that writes
+/// `part1.txt` and one that writes `part2.txt` both return `ok=true` with
+/// empty stdout; without the arguments the no-progress guard would see two
+/// identical rounds and wrap the run up early (review P1/B2).
+///
+/// `arguments` is normalized with `serde_json::to_string`, which renders an
+/// object in **sorted key order** (the `Map` is a `BTreeMap`; `preserve_order`
+/// is not enabled). That gives us both halves of the invariant: the same
+/// logical arguments always hash the same (so a real repeat is still caught,
+/// however the JSON fields were ordered), while different arguments hash
+/// differently (so a genuine step forward is not).
+pub fn progress_signature(receipts: &[(String, bool, String, serde_json::Value)]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for (name, ok, output) in receipts {
+    for (name, ok, output, args) in receipts {
         name.hash(&mut hasher);
         ok.hash(&mut hasher);
         output.hash(&mut hasher);
+        let canonical = serde_json::to_string(args).unwrap_or_default();
+        canonical.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -105,12 +119,12 @@ pub fn looks_like_tool_call(draft: &str) -> bool {
 /// approach, do not scold.
 pub fn no_progress_nudge(repeats: u32) -> String {
     format!(
-        "SCHEDULER: the last {repeats} tool round(s) produced results identical to \
-         the round before. Repeating them will not change the outcome. Either \
-         change approach (different tool, different arguments, or inspect the \
-         failure you are ignoring), or stop and state your best answer with what \
-         you know. If the next round produces the same result again, this run will \
-         be wrapped up."
+        "SCHEDULER: the last {repeats} tool round(s) repeated the same call (same \
+         tool, same arguments) and got the same result back. Repeating them will \
+         not change the outcome. Either change approach (different tool, different \
+         arguments, or inspect the failure you are ignoring), or stop and state \
+         your best answer with what you know. If the next round issues the same \
+         call again, this run will be wrapped up."
     )
 }
 
@@ -118,8 +132,23 @@ pub fn no_progress_nudge(repeats: u32) -> String {
 mod tests {
     use super::*;
 
-    fn receipt(name: &str, ok: bool, out: &str) -> (String, bool, String) {
-        (name.to_string(), ok, out.to_string())
+    fn receipt(name: &str, ok: bool, out: &str) -> (String, bool, String, serde_json::Value) {
+        (
+            name.to_string(),
+            ok,
+            out.to_string(),
+            serde_json::Value::Null,
+        )
+    }
+
+    /// A receipt that carries real tool arguments (the B2 case).
+    fn arg_receipt(
+        name: &str,
+        ok: bool,
+        out: &str,
+        args: serde_json::Value,
+    ) -> (String, bool, String, serde_json::Value) {
+        (name.to_string(), ok, out.to_string(), args)
     }
 
     #[test]
@@ -146,6 +175,82 @@ mod tests {
     fn order_matters() {
         let a = vec![receipt("a", true, "1"), receipt("b", true, "2")];
         let b = vec![receipt("b", true, "2"), receipt("a", true, "1")];
+        assert_ne!(progress_signature(&a), progress_signature(&b));
+    }
+
+    // ---- B2: the signature must see the tool's arguments ----------------
+    //
+    // The whole point of the fix: six distinct no-output writes used to look
+    // like one repeated round and got wrapped up early. They must now hash
+    // differently, while a true repeat (same args) still hashes the same.
+
+    #[test]
+    fn different_arguments_with_identical_output_differ() {
+        // Two bash calls, both ok, both empty stdout, different targets.
+        let a = vec![arg_receipt(
+            "bash",
+            true,
+            "",
+            serde_json::json!({"command": "echo a > part1.txt"}),
+        )];
+        let b = vec![arg_receipt(
+            "bash",
+            true,
+            "",
+            serde_json::json!({"command": "echo b > part2.txt"}),
+        )];
+        assert_ne!(
+            progress_signature(&a),
+            progress_signature(&b),
+            "different arguments must not look like a repeat"
+        );
+    }
+
+    #[test]
+    fn identical_arguments_and_output_hash_identically() {
+        // A genuine repeat: same command, same empty output → same signature.
+        let a = vec![arg_receipt(
+            "bash",
+            true,
+            "",
+            serde_json::json!({"command": "echo a > part1.txt"}),
+        )];
+        let b = vec![arg_receipt(
+            "bash",
+            true,
+            "",
+            serde_json::json!({"command": "echo a > part1.txt"}),
+        )];
+        assert_eq!(progress_signature(&a), progress_signature(&b));
+    }
+
+    #[test]
+    fn argument_field_order_does_not_bypass_the_guard() {
+        // BTreeMap canonicalization: the same logical arguments written with
+        // different key order must hash identically (no bypass by reordering).
+        let a = vec![arg_receipt(
+            "bash",
+            true,
+            "",
+            serde_json::json!({"path": "/x", "content": "1"}),
+        )];
+        let b = vec![arg_receipt(
+            "bash",
+            true,
+            "",
+            serde_json::json!({"content": "1", "path": "/x"}),
+        )];
+        assert_eq!(
+            progress_signature(&a),
+            progress_signature(&b),
+            "key order must not change the canonical signature"
+        );
+    }
+
+    #[test]
+    fn null_and_object_arguments_are_distinct() {
+        let a = vec![arg_receipt("bash", true, "", serde_json::Value::Null)];
+        let b = vec![arg_receipt("bash", true, "", serde_json::json!({}))];
         assert_ne!(progress_signature(&a), progress_signature(&b));
     }
 

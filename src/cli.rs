@@ -193,6 +193,57 @@ pub enum Command {
         #[arg(long)]
         merged: bool,
     },
+
+    /// Pre-dream lane: nightly trajectory distillation → synthesized
+    /// tool candidates → human review → the existing promote chain.
+    /// (Truffle¹-inspired pre-dreaming; run/list/approve/reject.)
+    Predream {
+        #[command(subcommand)]
+        action: PredreamAction,
+    },
+}
+
+/// Actions for `sigil predream`.
+#[derive(Subcommand, Debug)]
+pub enum PredreamAction {
+    /// Scan recent sessions, distill signals, and synthesize candidates
+    /// (needs the configured endpoint; stages candidates, never promotes).
+    Run {
+        /// How many newest session files to consider.
+        #[arg(long, default_value_t = 20)]
+        sessions: usize,
+        /// Cap on candidates synthesized this run.
+        #[arg(long, default_value_t = 3)]
+        max_candidates: usize,
+        /// Scan + digest only: no model call, nothing written.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// List pre-dream candidates awaiting human review.
+    List,
+    /// Approve a pending candidate: re-runs the full battery, then
+    /// promotes through the existing chain (versioned rollback point +
+    /// Evolution report + audit line).
+    Approve {
+        /// Candidate id (see `sigil predream list`).
+        id: u32,
+    },
+    /// Reject a pending candidate: archive it and record the reason in
+    /// the refinement audit.
+    Reject {
+        /// Candidate id (see `sigil predream list`).
+        id: u32,
+        /// Why (goes into refinements.jsonl).
+        #[arg(long)]
+        reason: String,
+    },
+    /// Register/replace the nightly daemon job that runs the lane
+    /// (deterministic code path in the daemon's cron tick, no model turn).
+    Schedule {
+        /// Interval between lane runs, in hours.
+        #[arg(long, default_value_t = 24)]
+        interval_hours: u64,
+    },
 }
 
 /// Actions for `sigil plan`.

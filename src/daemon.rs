@@ -177,6 +177,37 @@ pub async fn serve(
                 }) else {
                     continue;
                 };
+                if job.kind == "predream" {
+                    // Phase 81: the pre-dream lane is deterministic code +
+                    // one completion call — run it here instead of injecting
+                    // a prompt into a session (a model turn would be
+                    // non-deterministic and could burn steps on nothing).
+                    eprintln!("  [daemon] cron predream lane firing");
+                    let mut lane_paths = crate::evolution::predream::LanePaths::from_defaults();
+                    // The daemon may run with custom session storage — the
+                    // lane must read THOSE sessions. (Harness/tools dirs
+                    // stay at their default layout in v1; the daemon does
+                    // not thread custom harness/tools dirs through serve.)
+                    lane_paths.sessions_dir = cron_sessions_dir.clone();
+                    let opts = crate::evolution::predream::LaneOptions {
+                        provider: cron_provider.clone(),
+                        model: cron_config.model.clone(),
+                        reasoning_effort: cron_config.reasoning_effort.clone(),
+                        sessions_window: crate::evolution::trajectory::DEFAULT_SESSION_WINDOW,
+                        max_candidates: 3,
+                        dry_run: false,
+                    };
+                    match crate::evolution::predream::run_once(&lane_paths, &opts).await {
+                        Ok(summary) => eprintln!("  [daemon] predream: {summary}"),
+                        Err(e) => eprintln!("  [daemon] predream lane error: {e:#}"),
+                    }
+                    if let Err(error) =
+                        crate::cron::record_run(&cron_path, &job, crate::cron::now_unix())
+                    {
+                        eprintln!("warning: saving cron run: {error:#}");
+                    }
+                    continue;
+                }
                 let target = job
                     .session
                     .clone()

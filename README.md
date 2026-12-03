@@ -313,6 +313,17 @@ file > defaults. `--tools-dir` (Lua tools, default `config dir/sigil/tools/`),
 - **Harness self-improvement** — `improve_harness`: the model can edit its
   own `system_prompt.md` (`edit_prompt`) and add skills (`add_skill`) —
   the instruction layer evolves from within, recompile-free.
+- **Pre-dream lane** — `sigil predream run|list|approve|reject|schedule`:
+  an offline evolution loop inspired by "pre-dreaming". It distills the
+  newest session logs into a deterministic digest (consecutive tool
+  failures, identical repeated calls, approval rejections — each with
+  `session:line` evidence), asks the model for at most a few Lua tool
+  candidates **as text** (no tools attached to that call), pre-validates
+  them (schema header + ≥2 distinct declared cases) and stages them for
+  **human review** — `approve` re-runs the full battery and promotes
+  through the versioned chain, `reject` archives and audits the reason.
+  `schedule` registers a nightly daemon job that runs the lane as plain
+  code. `SIGIL_FREEZE=1` disables the whole lane.
 - **Harness bundle** — `config dir/sigil/harness/` holds `system_prompt.md` and
   `skills/`; edit files (not code) to change agent behavior.
 - **Safety (3 layers)** — approval gate (destructive commands rejected in

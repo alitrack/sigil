@@ -260,6 +260,14 @@ llama.cpp、DeepSeek 等。配置文件位于平台配置目录
 - **Harness 自我改进** — `improve_harness`：模型可编辑自己的
   `system_prompt.md`（`edit_prompt`）和新增技能（`add_skill`）——
   指令层从内部进化，免重编译。
+- **Pre-dream lane（预做梦通道）** — `sigil predream run|list|approve|reject|schedule`：
+  离线进化回路。从最近的会话日志蒸馏出确定性信号摘要（连续工具失败、
+  同参重复调用、审批否决——每条带 `会话:行号` 证据），让模型**以纯文本**
+  形式提案至多几个 Lua 工具候选（该调用不挂任何工具，模型无法自己写盘），
+  预校验（schema 头 + ≥2 个互异声明用例）后进入**人工审查**——
+  `approve` 重跑完整电池并走版本化晋级链，`reject` 归档并把理由写入
+  审计。`schedule` 注册 nightly 守护任务，以纯代码路径跑通道。
+  `SIGIL_FREEZE=1` 时整条通道禁用。
 - **Harness bundle** — `配置目录/sigil/harness/` 存放 `system_prompt.md` 和
   `skills/`；改文件（不改代码）即可改变 agent 行为。
 - **Safety（三层）** — 审批门（破坏性命令非交互模式默认拒绝；REPL 里

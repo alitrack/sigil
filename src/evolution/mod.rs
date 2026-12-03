@@ -26,6 +26,9 @@ mod tests;
 #[cfg(test)]
 mod surface_tests;
 
+pub mod predream;
+pub mod trajectory;
+
 /// Upper bound on declared cases per candidate — keeps the battery cheap
 /// enough that a model can afford it on every attempt.
 pub const MAX_CASES: usize = 8;

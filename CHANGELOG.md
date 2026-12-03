@@ -13,6 +13,54 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 81 — 2026-12-03 (pre-dream lane: nightly trajectory → synthesized candidates → human review)
+
+Truffle¹-inspired offline evolution lane (research note #2026120302):
+the versioned asset tree sigil already had (P22 versions + P73 chain);
+the missing piece was **pre-dreaming** — distilling the day's real usage
+into checkable improvement candidates instead of waiting for in-session
+inspiration.
+
+- Phase A, `src/evolution/trajectory.rs`: deterministic digest over the
+  newest N session JSONLs — three audit-grade signal families, each with
+  `session_id:line` evidence pointers: `tool_failures` (same tool failing
+  ≥3 times consecutively — a within-session property: runs reset on
+  success and at session boundaries), `repeated_calls` (identical
+  (tool, args) ≥3 times — the exploration tax), `user_correction` (≥2
+  approval rejections of the same tool).
+- Phase B, `src/evolution/predream.rs` `run_once`: ONE completion call
+  with a self-contained system prompt; the model returns fenced
+  ```predream JSON blocks (name/code/rationale) with **no tools attached**
+  — it cannot write anything itself. Proposals are pre-validated
+  fail-closed (sanitized name, `-- schema:` header present + valid, ≥2
+  distinct declared cases) before staging via the existing `stage()`;
+  survivors land in `evolution/candidates/` with a human-readable
+  `.diff.md` + provenance `.meta.json` under `evolution/predream/`. An
+  empty digest produces a "no candidates" report — never an empty
+  candidate. `--dry-run` scans and prints the digest without a model call
+  or any write.
+- Phase C human review gate: `sigil predream list|approve|reject`.
+  Approve re-runs the full battery (schema gate → fresh sandbox → cases
+  double-run) and promotes through the existing chain (versioned rollback
+  point, Evolution #NNNN report, audit lines); reject archives under
+  `evolution/predream/rejected/` and records the reason in
+  `refinements.jsonl` (`predream_approve` / `predream_reject` actions).
+  Pre-dream candidates carry an extra human gate the in-session
+  `create_lua_tool` path does not have: offline batch synthesis is
+  higher-risk than a single in-session proposal.
+- Phase D scheduling: `sigil predream schedule --interval-hours N` writes
+  a `kind: "predream"` job into the daemon's cron store (`cron::update`,
+  dir-locked); the daemon tick runs the lane as deterministic code —
+  never a model turn — and records the run. Known limitation: the daemon
+  lane reads the default harness/tools layout (custom
+  `--harness-dir`/`--tools-dir` are not threaded through `serve()`).
+- Safety: `SIGIL_FREEZE=1` disables the entire lane (run / reject /
+  approve all bail).
+- Docs deviation from the spec: the synthesis prompt is a module constant,
+  not a harness skill file — the lane must not depend on (or mutate) the
+  global harness to run.
+- Tests: 13 new (trajectory 6, predream 7); raw total **482 green**.
+
 ### Phase 80 — 2026-12-02 (auto context budget: probe `max_model_len`, share 0.75; industry threshold survey)
 
 Root fix for the Phase 79 finding. When no explicit budget is set

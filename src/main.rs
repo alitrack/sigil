@@ -441,6 +441,81 @@ async fn main() -> Result<()> {
             }
             mcp::server::serve(&tools, &resources).await
         }
+        Some(Command::Predream { action }) => {
+            let harness_dir = cli
+                .harness_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(harness::default_harness_dir);
+            let tools_dir = cli
+                .tools_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(scripted::default_tools_dir);
+            let sessions_dir = cli
+                .sessions_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(session::default_sessions_dir);
+            match action {
+                cli::PredreamAction::List => {
+                    let items = evolution::predream::pending(&harness_dir)?;
+                    if items.is_empty() {
+                        println!("no pre-dream candidates pending review");
+                    }
+                    for p in &items {
+                        println!(
+                            "{:04}  {}  staged {}  candidate: {}",
+                            p.id,
+                            p.name,
+                            p.staged_at,
+                            p.candidate_path.display()
+                        );
+                        if let Some(diff) = &p.diff_path {
+                            println!("      diff: {}", diff.display());
+                        }
+                    }
+                }
+                cli::PredreamAction::Approve { id } => {
+                    // CLI context: nothing to hot-register (the promoted
+                    // file is picked up by the next sigil start / daemon).
+                    let register = |_name: &str, _path: std::path::PathBuf| {};
+                    let msg =
+                        evolution::predream::approve(&harness_dir, &tools_dir, *id, &register)?;
+                    println!("{msg}");
+                }
+                cli::PredreamAction::Reject { id, reason } => {
+                    let msg = evolution::predream::reject(&harness_dir, *id, reason)?;
+                    println!("{msg}");
+                }
+                cli::PredreamAction::Schedule { interval_hours } => {
+                    let msg = evolution::predream::schedule(&sessions_dir, *interval_hours)?;
+                    println!("{msg}");
+                }
+                cli::PredreamAction::Run {
+                    sessions,
+                    max_candidates,
+                    dry_run,
+                } => {
+                    let paths = evolution::predream::LanePaths {
+                        sessions_dir,
+                        harness_dir,
+                        tools_dir,
+                    };
+                    let opts = evolution::predream::LaneOptions {
+                        provider: provider_arc.clone(),
+                        model: config.model.clone(),
+                        reasoning_effort: config.reasoning_effort.clone(),
+                        sessions_window: *sessions,
+                        max_candidates: *max_candidates,
+                        dry_run: *dry_run,
+                    };
+                    let summary = evolution::predream::run_once(&paths, &opts).await?;
+                    println!("{summary}");
+                }
+            }
+            Ok(())
+        }
         Some(Command::Refinements { merged }) => {
             let global_dir = cli
                 .harness_dir

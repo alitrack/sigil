@@ -67,8 +67,32 @@ pub fn check(call_name: &str, arguments: &serde_json::Value) -> GateDecision {
 /// so a benchmark's held-out phase measures transfer rather than further
 /// mutation. Single source of truth — every write-capable tool calls this, so
 /// a new write surface cannot silently skip the freeze.
+///
+/// In tests the `SIGIL_FREEZE` env var is process-global and two tests
+/// toggling it concurrently would poison each other (the same race this
+/// project has hit with other shared state), so tests use
+/// [`set_test_frozen`] — a thread-local override — instead of mutating the
+/// environment.
 pub fn is_frozen() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_FROZEN.with(|c| *c.borrow()) {
+        return v;
+    }
     std::env::var_os("SIGIL_FREEZE").is_some_and(|v| v == "1")
+}
+
+/// Set the freeze state for the current test thread (`None` = fall back to
+/// the `SIGIL_FREEZE` env var). Test-only.
+#[cfg(test)]
+pub fn set_test_frozen(v: Option<bool>) {
+    TEST_FROZEN.with(|c| *c.borrow_mut() = v);
+}
+
+// Test-thread freeze override (see [`is_frozen`]).
+#[cfg(test)]
+thread_local! {
+    static TEST_FROZEN: std::cell::RefCell<Option<bool>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 // ---------------------------------------------------------------------------

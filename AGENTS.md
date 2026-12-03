@@ -192,7 +192,11 @@ workspace (escalation fails closed without an approval channel), so
   `read_file`, Lua `host.read_file` and Lua `host.env`.
 - **Freeze**: `safety::is_frozen()` (`SIGIL_FREEZE=1`) is the single check
   every write surface calls (remember, memory_delete, create_lua_tool,
-  improve_harness, hooks). Add it to any new write tool.
+  improve_harness, hooks). Add it to any new write tool. Rollback of a
+  capability asset is enforced at the shared write boundary
+  `harness::versions::restore` (covers the `skill_rollback` tool and the
+  evolution rollback), so a frozen run cannot revert a live tool/prompt/skill
+  through either path.
 - **Environment hygiene**: MCP servers are spawned with `env_clear()` (never
   leak parent secrets); only PATH/HOME are restored.
 - **No blocking_lock / nested block_on**: inside the tokio runtime, use

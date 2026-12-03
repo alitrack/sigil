@@ -83,6 +83,16 @@ pub fn restore(
     name: &str,
     version: &str,
 ) -> anyhow::Result<String> {
+    // Shared freeze boundary (review P1/B4): restoring a capability asset
+    // (tool / prompt / skill / hook) is a write to the evolution surface, so
+    // a frozen run must refuse it. Placed here — not in each caller — so no
+    // rollback path (the `skill_rollback` tool, the evolution rollback, any
+    // future one) can skip the check and mutate a live asset during a
+    // benchmark's held-out phase. `evolution::rollback` keeps its own check
+    // for a crisper message before it reaches here.
+    if crate::safety::is_frozen() {
+        anyhow::bail!("frozen mode (SIGIL_FREEZE=1): restore of {kind}/{name} is disabled");
+    }
     let ext = match kind {
         "tools" | "hooks" => "lua",
         _ => "md",
@@ -252,5 +262,66 @@ mod tests {
         // The live tool file was overwritten, directly under tools dir.
         let on_disk = std::fs::read_to_string(&tool).unwrap();
         assert_eq!(on_disk, "v1");
+    }
+
+    // ---- B4 (review P1): a frozen run cannot restore a capability asset.
+    //
+    // `restore` is the shared write boundary every rollback path funnels
+    // through (the `skill_rollback` tool and the evolution rollback). The
+    // `skill_rollback` tool called it directly without a freeze check, so a
+    // frozen benchmark's held-out phase could still mutate a live tool /
+    // prompt / skill. The check lives here so no rollback path can skip it.
+
+    /// Build a fresh harness dir with one backed-up tool that has since been
+    /// edited (so a rollback has a real change to make).
+    fn frozen_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = fresh(tag);
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let tool = tools.join("t.lua");
+        std::fs::write(&tool, "OLD_TOOL").unwrap();
+        backup(&tools, "tools", "t", "OLD_TOOL");
+        std::fs::write(&tool, "NEW_TOOL").unwrap();
+        (tools, tool)
+    }
+
+    #[test]
+    fn frozen_run_cannot_restore_a_capability_asset() {
+        let (tools, tool) = frozen_fixture("frozen-restore");
+        let stamp = versions_of(&tools, "tools", "t")
+            .iter()
+            .map(|(s, _)| s.clone())
+            .next()
+            .unwrap();
+        crate::safety::set_test_frozen(Some(true));
+        // The live asset is currently NEW_TOOL; a rollback would restore the
+        // archived OLD_TOOL. Under freeze it must be refused and the live
+        // file must stay NEW_TOOL (not flipped to OLD).
+        let err = restore(&tools, "tools", "t", &stamp).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("frozen"),
+            "refusal should cite the freeze, got: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&tool).unwrap(),
+            "NEW_TOOL",
+            "frozen restore must not touch the live asset"
+        );
+        crate::safety::set_test_frozen(None);
+    }
+
+    #[test]
+    fn unfrozen_run_restores_as_before() {
+        let (tools, tool) = frozen_fixture("unfrozen-restore");
+        let stamp = versions_of(&tools, "tools", "t")
+            .iter()
+            .map(|(s, _)| s.clone())
+            .next()
+            .unwrap();
+        crate::safety::set_test_frozen(Some(false));
+        let restored = restore(&tools, "tools", "t", &stamp).unwrap();
+        assert_eq!(restored, "OLD_TOOL");
+        assert_eq!(std::fs::read_to_string(&tool).unwrap(), "OLD_TOOL");
+        crate::safety::set_test_frozen(None);
     }
 }

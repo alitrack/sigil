@@ -231,5 +231,5 @@ workspace (escalation fails closed without an approval channel), so
 - Version bumps: README top + README release notes + CHANGELOG.md/CHANGELOG_cn.md
   phase entries + Cargo.toml version, one commit, then tag `vX.Y.Z` for
   the release workflow.
-- Git push to GitHub requires the proxy:
-  `https_proxy=http://172.19.112.1:7897 timeout 150 git push origin main`.
+- Git push to GitHub uses the SSH remote directly (`git@github.com:alitrack/sigil.git`);
+  no proxy needed (the old WSL/Windows-host proxy recipe is obsolete).

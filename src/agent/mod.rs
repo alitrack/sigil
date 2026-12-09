@@ -30,6 +30,23 @@ use crate::llm::provider::{ChatComplete, ChatMessage, ChatRequest, LlmProvider, 
 use crate::safety;
 use crate::tools::ToolRegistry;
 
+tokio::task_local! {
+    static TURN_CANCELLATION: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+pub(crate) async fn with_turn_cancellation<F: std::future::Future>(
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    future: F,
+) -> F::Output {
+    TURN_CANCELLATION.scope(flag, future).await
+}
+
+fn cancellation_requested() -> bool {
+    TURN_CANCELLATION
+        .try_with(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod compact_tests;
 #[cfg(test)]
@@ -405,6 +422,13 @@ pub struct RunFailure {
     pub messages: Vec<ChatMessage>,
     /// How many loop iterations were consumed before the failure.
     pub steps: u32,
+    /// Observed subtotal only; failed auxiliary calls and provider-internal
+    /// attempts may be omitted even if a request event captured partial usage.
+    #[allow(dead_code)] // Available to callers that consume failure accounting.
+    pub observed_tokens: Option<TokenUsage>,
+    /// False until every request, including failures and auxiliary calls, is accounted for.
+    #[allow(dead_code)] // Available to callers that consume failure accounting.
+    pub usage_complete: bool,
 }
 
 /// Trim a transcript at the moment of a mid-turn failure so it is safe to
@@ -451,11 +475,14 @@ fn fail_with_partial(
     partial: &mut Option<RunFailure>,
     messages: &[ChatMessage],
     step: u32,
+    tokens: Option<TokenUsage>,
     err: anyhow::Error,
 ) -> anyhow::Error {
     *partial = Some(RunFailure {
         messages: repair_partial_transcript(messages),
         steps: step,
+        observed_tokens: tokens,
+        usage_complete: false,
     });
     err
 }
@@ -530,6 +557,37 @@ fn log_request_usage(config: &AgentConfig, kind: &str, usage: Option<TokenUsage>
     }
 }
 
+// Emit exactly one event per provider invocation, including cancellation and
+// failures before headers. An incomplete request's usage is only a subtotal.
+struct RequestUsageGuard<'a> {
+    config: &'a AgentConfig,
+    kind: &'static str,
+    usage: Option<TokenUsage>,
+    complete: bool,
+}
+
+impl<'a> RequestUsageGuard<'a> {
+    fn new(config: &'a AgentConfig, kind: &'static str) -> Self {
+        Self {
+            config,
+            kind,
+            usage: None,
+            complete: false,
+        }
+    }
+}
+
+impl Drop for RequestUsageGuard<'_> {
+    fn drop(&mut self) {
+        let kind = if self.complete {
+            self.kind.to_string()
+        } else {
+            format!("{} failed", self.kind)
+        };
+        log_request_usage(self.config, &kind, self.usage);
+    }
+}
+
 /// Refresh the harness prompt while retaining tool history and compaction summaries.
 pub fn messages_for_turn(history: &[ChatMessage], system: String) -> Vec<ChatMessage> {
     let mut messages = history.to_vec();
@@ -585,6 +643,15 @@ pub async fn run_messages(
     let mut step: u32 = 0;
     let mut tokens: Option<TokenUsage> = None;
     let mut prompt_budget = context::PromptBudget::default();
+    if cancellation_requested() {
+        return Err(fail_with_partial(
+            partial,
+            &messages,
+            step,
+            tokens,
+            anyhow::anyhow!("turn cancellation requested"),
+        ));
+    }
     // Phase A2: turn 事件只写一次（run = 一个 turn，多 step）。
     let mut turn_started = false;
     // One retry after an EMPTY non-tool response (reasoning models can
@@ -604,7 +671,10 @@ pub async fn run_messages(
             &prompt_budget,
         )
         .await
-        {
+        .map(|(draft, usage)| {
+            accumulate_usage(&mut tokens, usage);
+            (draft, usage)
+        }) {
             Ok((draft, _)) if !draft.trim().is_empty() => {
                 // A leaked tool call is not an answer: a model that ignores
                 // "do not call tools" emits the call as text, and that text
@@ -638,6 +708,15 @@ pub async fn run_messages(
     let mut stalled_rounds: u32 = 0;
 
     loop {
+        if cancellation_requested() {
+            return Err(fail_with_partial(
+                partial,
+                &messages,
+                step,
+                tokens,
+                anyhow::anyhow!("turn cancellation requested"),
+            ));
+        }
         // Cross-instance sync: if another sigil process edited the
         // harness dir since our last turn, reload the prompt state so
         // this instance sees the change (cheap fingerprint when idle).
@@ -667,12 +746,12 @@ pub async fn run_messages(
                         *g = u;
                         b
                     }
-                    Err(e) => return Err(fail_with_partial(partial, &messages, step, e)),
+                    Err(e) => return Err(fail_with_partial(partial, &messages, step, tokens, e)),
                 }
             } else {
                 match account(&mut g) {
                     Ok(b) => b,
-                    Err(e) => return Err(fail_with_partial(partial, &messages, step, e)),
+                    Err(e) => return Err(fail_with_partial(partial, &messages, step, tokens, e)),
                 }
             };
             messages.retain(|m| {
@@ -722,6 +801,7 @@ pub async fn run_messages(
                 step,
                 RunState::StepLimitReached,
                 fallback_draft,
+                partial,
             )
             .await;
         }
@@ -747,6 +827,7 @@ pub async fn run_messages(
                         partial,
                         &messages,
                         step,
+                        tokens,
                         e.context("on_turn_start hook"),
                     ));
                 }
@@ -795,6 +876,7 @@ pub async fn run_messages(
                 partial,
                 &messages,
                 step,
+                tokens,
                 anyhow::anyhow!("会话一致性校验失败（Model-visible means logged）：{v}"),
             ));
         }
@@ -814,6 +896,7 @@ pub async fn run_messages(
         // the provider's window. When the LLM call fails with a
         // context-window / malformed-history error, compact once and
         // retry before giving up.
+        let mut request_guard = RequestUsageGuard::new(config, "stream");
         let mut stream = match provider.chat_stream(req.clone()).await {
             Ok(s) => s,
             Err(e) if is_recoverable_llm_error(&e) && messages.len() > 4 => {
@@ -853,6 +936,8 @@ pub async fn run_messages(
                     // transcript — the old code dropped this stream and fell
                     // through to a spurious error); failure ends the turn and
                     // carries the partial transcript out (B1).
+                    drop(request_guard);
+                    request_guard = RequestUsageGuard::new(config, "stream");
                     match provider.chat_stream(req.clone()).await {
                         Ok(s) => s,
                         Err(retry_err) => {
@@ -860,6 +945,7 @@ pub async fn run_messages(
                                 partial,
                                 &messages,
                                 step,
+                                tokens,
                                 retry_err.context("starting completion (after compaction)"),
                             ));
                         }
@@ -869,6 +955,7 @@ pub async fn run_messages(
                         partial,
                         &messages,
                         step,
+                        tokens,
                         e.context("starting completion"),
                     ));
                 }
@@ -878,6 +965,7 @@ pub async fn run_messages(
                     partial,
                     &messages,
                     step,
+                    tokens,
                     e.context("starting completion"),
                 ));
             }
@@ -893,6 +981,7 @@ pub async fn run_messages(
         // request from the CURRENT transcript and discards the partial
         // text (keeping it would duplicate content across the retry).
         let mut stream_retries = 0u8;
+        let mut finished = false;
         // Streamed tool-call fragments accumulated across the stream;
         // cleared on retry along with the partial text.
         let mut streamed_fragments: Vec<crate::llm::provider::ToolCall> = Vec::new();
@@ -903,6 +992,7 @@ pub async fn run_messages(
                     Ok(chunk) => {
                         if chunk.usage.is_some() {
                             request_usage = chunk.usage;
+                            request_guard.usage = chunk.usage;
                         }
                         if let Some(u) = chunk.usage {
                             prompt_budget.observe(
@@ -922,12 +1012,14 @@ pub async fn run_messages(
                         if chunk.done {
                             if let Some(u) = trailing_usage(&mut stream, request_usage).await {
                                 request_usage = Some(u);
+                                request_guard.usage = Some(u);
                                 prompt_budget.observe(
                                     u.prompt_tokens as usize,
                                     &req.messages,
                                     &req.tools,
                                 );
                             }
+                            finished = true;
                             break;
                         }
                     }
@@ -946,7 +1038,8 @@ pub async fn run_messages(
                          retrying once from the current transcript"
                     );
                     accumulate_usage(&mut tokens, request_usage);
-                    log_request_usage(config, "stream retry", request_usage);
+                    drop(request_guard);
+                    request_guard = RequestUsageGuard::new(config, "stream");
                     request_usage = None;
                     text.clear();
                     tool_calls_requested = false;
@@ -958,24 +1051,36 @@ pub async fn run_messages(
                                 partial,
                                 &messages,
                                 step,
+                                tokens,
                                 e2.context("starting completion (after mid-stream retry)"),
                             ));
                         }
                     }
                 }
                 Some(e) => {
-                    log_request_usage(config, "stream failed", request_usage);
+                    accumulate_usage(&mut tokens, request_usage);
                     return Err(fail_with_partial(
                         partial,
                         &messages,
                         step,
+                        tokens,
                         e.context("reading stream"),
                     ));
                 }
             }
         }
         accumulate_usage(&mut tokens, request_usage);
-        log_request_usage(config, "stream", request_usage);
+        request_guard.complete = finished;
+        drop(request_guard);
+        if cancellation_requested() {
+            return Err(fail_with_partial(
+                partial,
+                &messages,
+                step,
+                tokens,
+                anyhow::anyhow!("turn cancellation requested"),
+            ));
+        }
 
         if tool_calls_requested {
             // Tell the UI the text stream is interrupted by tool calls.
@@ -997,8 +1102,13 @@ pub async fn run_messages(
             if tool_calls.is_empty() {
                 let mut replay_retries = 0u8;
                 let c: ChatComplete = loop {
+                    let mut guard = RequestUsageGuard::new(config, "tool replay");
                     match provider.chat_complete(req.clone()).await {
-                        Ok(c) => break c,
+                        Ok(c) => {
+                            guard.usage = c.usage;
+                            guard.complete = true;
+                            break c;
+                        }
                         Err(e) if replay_retries < 1 && is_transient_stream_error(&e) => {
                             replay_retries += 1;
                             eprintln!(
@@ -1010,6 +1120,7 @@ pub async fn run_messages(
                                 partial,
                                 &messages,
                                 step,
+                                tokens,
                                 e.context("replaying completion for tool calls"),
                             ));
                         }
@@ -1020,10 +1131,18 @@ pub async fn run_messages(
             }
             if let Some(c) = &complete {
                 accumulate_usage(&mut tokens, c.usage);
-                log_request_usage(config, "tool replay", c.usage);
                 if let Some(u) = c.usage {
                     prompt_budget.observe(u.prompt_tokens as usize, &req.messages, &req.tools);
                 }
+            }
+            if cancellation_requested() {
+                return Err(fail_with_partial(
+                    partial,
+                    &messages,
+                    step,
+                    tokens,
+                    anyhow::anyhow!("turn cancellation requested"),
+                ));
             }
             if tool_calls.is_empty() {
                 // Model asked for tools but sent none; treat text as answer.
@@ -1116,7 +1235,7 @@ pub async fn run_messages(
             let gate = ToolGate::new(&*tools, &breaker, Some(config), approver);
             for call in &tool_calls {
                 let verdict = match gate.gate(call).await {
-                    Err(e) => return Err(fail_with_partial(partial, &messages, step, e)),
+                    Err(e) => return Err(fail_with_partial(partial, &messages, step, tokens, e)),
                     Ok(v) => v,
                 };
                 match verdict {
@@ -1131,6 +1250,17 @@ pub async fn run_messages(
                         call: call.clone(),
                         blocked: Some(reason),
                     }),
+                }
+            }
+
+            // A cancellation arriving during authorization prevents the batch
+            // from starting; emit paired blocked results for the logged calls.
+            if cancellation_requested() {
+                executables.clear();
+                for plan in &mut plans {
+                    if plan.blocked.is_none() {
+                        plan.blocked = Some("turn cancellation requested".into());
+                    }
                 }
             }
 
@@ -1150,6 +1280,7 @@ pub async fn run_messages(
                 executed.into_iter().collect();
 
             let mut round_receipts: Vec<(String, bool, String, serde_json::Value)> = Vec::new();
+            let mut observation_error = None;
             for (i, plan) in plans.into_iter().enumerate() {
                 let blocked = plan.blocked.clone();
                 let (ran, raw) = match blocked {
@@ -1161,15 +1292,15 @@ pub async fn run_messages(
                             .unwrap_or_else(|| "error: tool produced no result".into()),
                     ),
                 };
-                let msg = match gate.observe(&plan.call, ran, raw).await {
-                    Ok(m) => m,
-                    Err(e) => {
-                        return Err(fail_with_partial(
-                            partial,
-                            &messages,
-                            step,
-                            e.context("observing tool result"),
-                        ));
+                let msg = if observation_error.is_some() {
+                    gate.observe_unmodified(&plan.call, ran, raw)
+                } else {
+                    match gate.observe(&plan.call, ran, raw.clone()).await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            observation_error = Some(e.context("observing tool result"));
+                            raw
+                        }
                     }
                 };
                 round_receipts.push((
@@ -1183,6 +1314,18 @@ pub async fn run_messages(
                     plan.call.arguments.clone(),
                 ));
                 messages.push(ChatMessage::tool_result(msg, plan.call.id));
+            }
+            if let Some(error) = observation_error {
+                return Err(fail_with_partial(partial, &messages, step, tokens, error));
+            }
+            if cancellation_requested() {
+                return Err(fail_with_partial(
+                    partial,
+                    &messages,
+                    step,
+                    tokens,
+                    anyhow::anyhow!("turn cancellation requested"),
+                ));
             }
             // Scheduler ②: a round that produced exactly the same
             // (tool, ok, output) triples as the previous one achieved the same
@@ -1211,6 +1354,7 @@ pub async fn run_messages(
                         step,
                         RunState::NoProgress,
                         fallback_draft,
+                        partial,
                     )
                     .await;
                 }
@@ -1279,6 +1423,15 @@ pub async fn run_messages(
         {
             eprintln!("warning: on_done hook failed: {e:#}");
         }
+        if cancellation_requested() {
+            return Err(fail_with_partial(
+                partial,
+                &messages,
+                step,
+                tokens,
+                anyhow::anyhow!("turn cancellation requested"),
+            ));
+        }
         // Event sink: the final answer is model-visible output — log it
         // on every success exit (previously only the tool-call-replay
         // exit did, so callers had to append the assistant turn manually
@@ -1335,6 +1488,7 @@ async fn tool_less_call(
         temperature: None,
         reasoning_effort: config.reasoning_effort.clone(),
     };
+    let mut guard = RequestUsageGuard::new(config, "tool-less");
     let mut stream = provider.chat_stream(req).await.context("tool-less call")?;
     let mut text = String::new();
     let mut tokens: Option<TokenUsage> = None;
@@ -1342,6 +1496,7 @@ async fn tool_less_call(
         let chunk = chunk.context("reading tool-less call")?;
         if chunk.usage.is_some() {
             tokens = chunk.usage;
+            guard.usage = chunk.usage;
         }
         if !chunk.thinking {
             text.push_str(&chunk.delta);
@@ -1351,6 +1506,8 @@ async fn tool_less_call(
         }
         if chunk.done {
             tokens = trailing_usage(&mut stream, tokens).await;
+            guard.usage = tokens;
+            guard.complete = true;
             break;
         }
     }
@@ -1375,6 +1532,7 @@ async fn wrap_up(
     step: u32,
     state: RunState,
     fallback_draft: Option<String>,
+    partial: &mut Option<RunFailure>,
 ) -> Result<RunResult> {
     let attempt = tool_less_call(
         provider,
@@ -1386,6 +1544,18 @@ async fn wrap_up(
         prompt_budget,
     )
     .await;
+    if cancellation_requested() {
+        if let Ok((_, usage)) = &attempt {
+            accumulate_usage(&mut tokens, *usage);
+        }
+        return Err(fail_with_partial(
+            partial,
+            &messages,
+            step,
+            tokens,
+            anyhow::anyhow!("turn cancellation requested"),
+        ));
+    }
     let draft = fallback_draft.filter(|d| !d.trim().is_empty());
     // A wrap-up that is really a leaked tool call is not an answer either: the
     // same weak instruction-following that produces one in the draft produces
@@ -1448,6 +1618,15 @@ async fn wrap_up(
             .await
     {
         eprintln!("warning: on_done hook failed: {e:#}");
+    }
+    if cancellation_requested() {
+        return Err(fail_with_partial(
+            partial,
+            &messages,
+            step,
+            tokens,
+            anyhow::anyhow!("turn cancellation requested"),
+        ));
     }
     // Event sink: the wrap-up is model-visible output — log it (callers do not
     // append the assistant turn themselves; the loop owns assistant events on

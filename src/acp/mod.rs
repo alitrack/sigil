@@ -81,6 +81,18 @@ pub type TranscriptStore = Arc<
     std::sync::Mutex<std::collections::HashMap<String, Vec<crate::llm::provider::ChatMessage>>>,
 >;
 
+fn save_partial_transcript(
+    store: &TranscriptStore,
+    session: &str,
+    failure: crate::agent::RunFailure,
+) {
+    // The partial is authoritative even after compaction makes it shorter.
+    store
+        .lock()
+        .unwrap()
+        .insert(session.to_owned(), failure.messages);
+}
+
 /// Per-session runtime state: the working directory (from
 /// `agent/session/new`). The transcript lives in the shared
 /// [`TranscriptStore`] (background turns write it back). Forged by
@@ -92,14 +104,75 @@ struct SessionState {
     cwd: String,
 }
 
+/// Registries are checked out for a turn and returned on every exit, including
+/// cancellation. No registry or global map lock is held across agent execution.
+#[derive(Clone, Default)]
+struct SessionRegistries(Arc<std::sync::Mutex<std::collections::HashMap<String, ToolRegistry>>>);
+
+impl SessionRegistries {
+    fn checkout(&self, session: &str, base: &ToolRegistry) -> RegistryLease {
+        let registry = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session)
+            .unwrap_or_else(|| base.clone_shallow());
+        RegistryLease {
+            registries: self.clone(),
+            session: session.to_owned(),
+            registry: Some(registry),
+        }
+    }
+
+    fn remove(&self, session: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session);
+    }
+}
+
+struct RegistryLease {
+    registries: SessionRegistries,
+    session: String,
+    registry: Option<ToolRegistry>,
+}
+
+impl std::ops::Deref for RegistryLease {
+    type Target = ToolRegistry;
+    fn deref(&self) -> &Self::Target {
+        self.registry.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for RegistryLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.registry.as_mut().unwrap()
+    }
+}
+impl Drop for RegistryLease {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.take() {
+            self.registries
+                .0
+                .lock()
+                .unwrap()
+                .insert(self.session.clone(), registry);
+        }
+    }
+}
+
 /// Session state shared across messages.
 #[derive(Default)]
 pub struct AcpState {
     sessions: std::collections::HashMap<String, SessionState>,
     /// One running prompt per session; other sessions may run concurrently.
     active_turns: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    cancellations: Arc<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    >,
     /// session id → accumulated transcript (see [`TranscriptStore`]).
     transcripts: TranscriptStore,
+    registries: SessionRegistries,
     /// Mid-turn human-input requests: requestId → responder. The
     /// server-side AskCb registers a oneshot here before emitting an
     /// `agent_request_input` notification; the client answers with
@@ -146,7 +219,10 @@ impl AcpState {
     #[allow(dead_code)] // used by tests and host integrations
     pub fn register_input(&mut self, request_id: String) -> tokio::sync::oneshot::Receiver<Value> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending_inputs.lock().unwrap().insert(request_id, tx);
+        self.pending_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id, tx);
         rx
     }
 
@@ -307,11 +383,14 @@ pub async fn handle_message(state: &mut AcpState, msg: &Value) -> Result<Vec<Out
                 })
                 .unwrap_or_default();
 
-            let cwd = state
-                .sessions
-                .get(&session_id)
-                .map(|session| session.cwd.as_str())
-                .unwrap_or("");
+            let Some(session) = state.sessions.get(&session_id) else {
+                return Ok(vec![Out::Response {
+                    id: id.unwrap_or(Value::Null),
+                    result: None,
+                    error: Some(json!({"code": -32602, "message": "unknown session"})),
+                }]);
+            };
+            let cwd = session.cwd.as_str();
             let cwd = if cwd.is_empty() {
                 std::env::current_dir()?
             } else {
@@ -336,6 +415,13 @@ pub async fn handle_message(state: &mut AcpState, msg: &Value) -> Result<Vec<Out
                 session_id: session_id.clone(),
             };
             let active_turns = state.active_turns.clone();
+            let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            state
+                .cancellations
+                .lock()
+                .unwrap()
+                .insert(session_id.clone(), cancel_flag.clone());
+            let cancellations = state.cancellations.clone();
             let turn = state.turn.clone();
             let transcript = state
                 .transcripts
@@ -349,23 +435,39 @@ pub async fn handle_message(state: &mut AcpState, msg: &Value) -> Result<Vec<Out
             tokio::spawn(async move {
                 struct ActiveTurn {
                     sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+                    cancellations: Arc<
+                        std::sync::Mutex<
+                            std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+                        >,
+                    >,
                     session_id: String,
                 }
                 impl Drop for ActiveTurn {
                     fn drop(&mut self) {
-                        self.sessions.lock().unwrap().remove(&self.session_id);
+                        self.cancellations
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.session_id);
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.session_id);
                     }
                 }
                 let guard = ActiveTurn {
                     sessions: active_turns,
+                    cancellations,
                     session_id: session_id_for_turn.clone(),
                 };
-                let result = crate::agent::provider::with_execution_context(Some(context), async {
-                    match &turn {
-                        Some(t) => (t)(session_id_for_turn, prompt_text, transcript).await,
-                        None => Err(anyhow::anyhow!("no turn executor installed")),
-                    }
-                })
+                let result = crate::agent::with_turn_cancellation(
+                    cancel_flag,
+                    crate::agent::provider::with_execution_context(Some(context), async {
+                        match &turn {
+                            Some(t) => (t)(session_id_for_turn, prompt_text, transcript).await,
+                            None => Err(anyhow::anyhow!("no turn executor installed")),
+                        }
+                    }),
+                )
                 .await;
                 drop(guard);
                 let _ = done_tx.send(result);
@@ -382,7 +484,12 @@ pub async fn handle_message(state: &mut AcpState, msg: &Value) -> Result<Vec<Out
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            if state.active_turns.lock().unwrap().contains(&sid) {
+            if state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&sid)
+            {
                 return Ok(vec![Out::Response {
                     id: id.unwrap_or(Value::Null),
                     result: None,
@@ -392,7 +499,12 @@ pub async fn handle_message(state: &mut AcpState, msg: &Value) -> Result<Vec<Out
                 }]);
             }
             state.sessions.remove(&sid);
-            state.transcripts.lock().unwrap().remove(&sid);
+            state
+                .transcripts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&sid);
+            state.registries.remove(&sid);
             outs.push(Out::Response {
                 id: id.unwrap_or(Value::Null),
                 result: Some(Value::Null),
@@ -400,9 +512,35 @@ pub async fn handle_message(state: &mut AcpState, msg: &Value) -> Result<Vec<Out
             });
         }
         "agent/cancel" => {
+            let sid = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !state.sessions.contains_key(sid) {
+                return Ok(vec![Out::Response {
+                    id: id.unwrap_or(Value::Null),
+                    result: None,
+                    error: Some(json!({"code": -32602, "message": "unknown session"})),
+                }]);
+            }
+            let flag = state
+                .cancellations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(sid)
+                .cloned();
+            let Some(flag) = flag else {
+                return Ok(vec![Out::Response {
+                    id: id.unwrap_or(Value::Null),
+                    result: None,
+                    error: Some(json!({"code": -32000, "message": "session has no active prompt"})),
+                }]);
+            };
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            // The request is cooperative, and in-flight tools may still run.
             outs.push(Out::Response {
                 id: id.unwrap_or(Value::Null),
-                result: Some(json!({ "cancelled": true })),
+                result: Some(json!({ "cancelled": false, "cancellationRequested": true })),
                 error: None,
             });
         }
@@ -417,7 +555,12 @@ pub async fn handle_message(state: &mut AcpState, msg: &Value) -> Result<Vec<Out
                 .unwrap_or("")
                 .to_string();
             let response = params.get("response").cloned().unwrap_or(Value::Null);
-            match state.pending_inputs.lock().unwrap().remove(&request_id) {
+            match state
+                .pending_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id)
+            {
                 Some(tx) => {
                     let _ = tx.send(response);
                     outs.push(Out::Response {
@@ -575,6 +718,7 @@ pub async fn serve(
     // the shared store so the NEXT turn sees this one. A failed turn
     // keeps the prior transcript (no partial corruption).
     let transcripts_shared = state.transcripts();
+    let registries_shared = state.registries.clone();
     let turn = Arc::new(
         move |session_id: String,
               prompt: String,
@@ -583,7 +727,7 @@ pub async fn serve(
             'static,
             Result<(String, Vec<crate::llm::provider::ChatMessage>)>,
         > {
-            let mut tools = tools.clone_shallow();
+            let mut tools = registries_shared.checkout(&session_id, &tools);
             let config = agent_config.clone();
             let provider = provider.clone();
             let transcripts = transcripts_shared.clone();
@@ -612,18 +756,7 @@ pub async fn serve(
                     }
                     Err(e) => {
                         if let Some(f) = partial {
-                            let cur = transcripts
-                                .lock()
-                                .unwrap()
-                                .get(&session_id)
-                                .cloned()
-                                .unwrap_or_default();
-                            if f.messages.len() > cur.len() {
-                                transcripts
-                                    .lock()
-                                    .unwrap()
-                                    .insert(session_id.clone(), f.messages);
-                            }
+                            save_partial_transcript(&transcripts, &session_id, f);
                         }
                         Err(e)
                     }

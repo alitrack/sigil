@@ -26,6 +26,56 @@ end
 "#;
 
 #[test]
+fn report_finalize_failure_is_reported_after_live_promotion() {
+    let dir = tmp("report-finalization");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let cand = stage(&dir, "adder", GOOD_TOOL).unwrap();
+    let report_path = reports_dir(&dir).join(format!("Evolution-{:04}.md", cand.id));
+    std::fs::create_dir_all(&report_path).unwrap();
+    let message = promote(&dir, &tools, &cand, &|_, _| {}).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tools.join("adder.lua")).unwrap(),
+        GOOD_TOOL
+    );
+    assert!(message.contains("report finalization failed"), "{message}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn promotion_report_failure_preserves_live_tool() {
+    let dir = tmp("report-failure");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let live = tools.join("adder.lua");
+    std::fs::write(&live, "old").unwrap();
+    let cand = stage(&dir, "adder", GOOD_TOOL).unwrap();
+    std::fs::write(reports_dir(&dir), "blocks report directory").unwrap();
+    let registered = std::sync::atomic::AtomicBool::new(false);
+    assert!(
+        promote(&dir, &tools, &cand, &|_, _| {
+            registered.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(live).unwrap(), "old");
+    assert!(!registered.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn promotion_backup_failure_preserves_live_tool() {
+    let dir = tmp("backup-failure");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let live = tools.join("adder.lua");
+    std::fs::write(&live, "old").unwrap();
+    std::fs::write(tools.join("versions"), "blocks backup directory").unwrap();
+    let cand = stage(&dir, "adder", GOOD_TOOL).unwrap();
+    assert!(promote(&dir, &tools, &cand, &|_, _| {}).is_err());
+    assert_eq!(std::fs::read_to_string(live).unwrap(), "old");
+}
+
+#[test]
 fn parse_cases_reads_every_declared_case() {
     let cases = parse_cases(GOOD_TOOL).expect("cases");
     assert_eq!(cases.len(), 2);
@@ -86,6 +136,108 @@ fn stage_writes_a_candidate_file_and_keeps_ids_monotonic() {
     assert_eq!(b.id, 2);
     assert!(a.path.exists());
     assert!(a.path.to_string_lossy().contains("0001-adder"));
+}
+
+#[test]
+fn concurrent_different_names_never_share_candidate_id() {
+    let dir = tmp("distinct-id-race");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for name in ["alpha", "beta"] {
+        let barrier = barrier.clone();
+        let dir = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut first = true;
+            stage_with_allocation_hook(&dir, name, GOOD_TOOL, || {
+                if first {
+                    first = false;
+                    barrier.wait();
+                }
+            })
+            .unwrap()
+        }));
+    }
+    let a = handles.remove(0).join().unwrap();
+    let b = handles.remove(0).join().unwrap();
+    assert_ne!(
+        a.id, b.id,
+        "reports and promotion markers use candidate IDs globally"
+    );
+    assert_ne!(a.path, b.path);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn abandoned_id_reservation_is_not_a_candidate_and_is_not_reused() {
+    let dir = tmp("abandoned-id");
+    let reservations = evolution_root(&dir).join("candidate-ids");
+    std::fs::create_dir_all(&reservations).unwrap();
+    std::fs::write(reservations.join("0001.claim"), "").unwrap();
+    assert!(newest_candidate(&dir, "alpha").is_err());
+    let candidate = stage(&dir, "alpha", GOOD_TOOL).unwrap();
+    assert_eq!(candidate.id, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn candidate_id_process_worker() {
+    let Some(dir) = std::env::var_os("SIGIL_TEST_ID_RACE_DIR") else {
+        return;
+    };
+    let name = std::env::var("SIGIL_TEST_ID_RACE_NAME").unwrap();
+    let root = std::path::PathBuf::from(dir);
+    let mut first = true;
+    let candidate = stage_with_allocation_hook(&root, &name, GOOD_TOOL, || {
+        if !first {
+            return;
+        }
+        first = false;
+        std::fs::write(root.join(format!("ready-{name}")), "ready").unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(root.join("ready-alpha").exists() && root.join("ready-beta").exists()) {
+            assert!(
+                std::time::Instant::now() < until,
+                "other process never reached reservation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    })
+    .unwrap();
+    std::fs::write(
+        root.join(format!("result-{name}")),
+        candidate.id.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn concurrent_processes_reserve_distinct_ids_for_distinct_names() {
+    let dir = tmp("process-id-race");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut children = Vec::new();
+    for name in ["alpha", "beta"] {
+        children.push(
+            std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "evolution::tests::candidate_id_process_worker",
+                    "--nocapture",
+                ])
+                .env("SIGIL_TEST_ID_RACE_DIR", &dir)
+                .env("SIGIL_TEST_ID_RACE_NAME", name)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let a = std::fs::read_to_string(dir.join("result-alpha")).unwrap();
+    let b = std::fs::read_to_string(dir.join("result-beta")).unwrap();
+    assert_ne!(a, b);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -191,7 +343,7 @@ fn promote_writes_live_tool_archives_previous_and_logs() {
     assert!(report.exists());
     let body = std::fs::read_to_string(&report).unwrap();
     assert!(body.contains("PROMOTED"));
-    assert!(body.contains("action=rollback name=adder"));
+    assert!(body.contains("rollback: unavailable"));
     let audit = std::fs::read_to_string(dir.join("refinements.jsonl")).unwrap();
     assert!(audit.contains("\"action\":\"promote\""));
 }

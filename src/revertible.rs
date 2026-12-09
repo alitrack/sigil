@@ -75,7 +75,8 @@ impl EvolveEffect {
 /// (`revert_effects`).
 #[derive(Default)]
 pub struct EffectTracker {
-    stack: Mutex<Vec<EvolveEffect>>,
+    stack: Mutex<Vec<std::sync::Arc<EvolveEffect>>>,
+    rollback_lock: Mutex<()>,
 }
 
 impl EffectTracker {
@@ -85,7 +86,7 @@ impl EffectTracker {
 
     /// Number of effects currently pending rollback.
     pub fn pending(&self) -> usize {
-        self.stack.lock().map(|s| s.len()).unwrap_or(0)
+        self.stack.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Labels of the pending effects, in *application* order (oldest
@@ -94,50 +95,106 @@ impl EffectTracker {
     pub fn labels(&self) -> Vec<String> {
         self.stack
             .lock()
-            .map(|s| s.iter().map(|e| e.label.clone()).collect())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| e.label.clone())
+            .collect()
     }
 
     /// Register an applied effect (push onto the stack). Called by the
     /// write side immediately after a successful forward change.
     pub fn record(&self, effect: EvolveEffect) {
-        if let Ok(mut s) = self.stack.lock() {
-            s.push(effect);
-        }
+        self.stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(std::sync::Arc::new(effect));
     }
 
     /// Pop and revert the most recent effect. Returns its label, or
     /// `None` if there was nothing to roll back.
     pub fn rollback_one(&self) -> anyhow::Result<Option<String>> {
-        let effect = self.stack.lock().map(|mut s| s.pop()).unwrap_or(None);
-        match effect {
-            Some(e) => {
-                let label = e.label.clone();
-                (e.revert)()
-                    .map_err(|err| anyhow::anyhow!("revert failed for '{label}': {err}"))?;
-                Ok(Some(label))
-            }
-            None => Ok(None),
+        self.rollback_one_with_hook(|| {})
+    }
+
+    pub(crate) fn rollback_one_with_hook(
+        &self,
+        after_snapshot: impl FnOnce(),
+    ) -> anyhow::Result<Option<String>> {
+        if crate::safety::is_frozen() {
+            anyhow::bail!("frozen mode (SIGIL_FREEZE=1): reverting evolution effects is disabled");
         }
+        // Serialize rollbacks, but release the stack before acquiring any
+        // asset-directory lock: forward writes hold that lock while recording.
+        let _rollback = self
+            .rollback_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("rollback lock poisoned"))?;
+        let effect = self
+            .stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .cloned();
+        let Some(effect) = effect else {
+            return Ok(None);
+        };
+        after_snapshot();
+        self.revert_effect(&effect).map(Some)
+    }
+
+    fn revert_effect(&self, effect: &std::sync::Arc<EvolveEffect>) -> anyhow::Result<String> {
+        if crate::safety::is_frozen() {
+            anyhow::bail!("frozen mode (SIGIL_FREEZE=1): reverting evolution effects is disabled");
+        }
+        let top = self
+            .stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .cloned();
+        if !top
+            .as_ref()
+            .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, effect))
+        {
+            anyhow::bail!("rollback interrupted: a newer effect was recorded");
+        }
+        let label = effect.label.clone();
+        (effect.revert)().map_err(|err| anyhow::anyhow!("revert failed for '{label}': {err}"))?;
+        let mut stack = self.stack.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = stack
+            .iter()
+            .rposition(|entry| std::sync::Arc::ptr_eq(entry, effect))
+        {
+            stack.remove(i);
+        }
+        Ok(label)
     }
 
     /// Revert up to `n` most-recent effects (LIFO). `n == 0` means *all*
-    /// pending effects. Returns the labels reverted, in the order they were
-    /// reverted (newest first). Stops — and returns what it has so far — if
-    /// a revert fails, leaving the already-reverted effects undone and the
-    /// remaining ones still pending (best-effort; the error says which one
-    /// broke).
+    /// pending at invocation. Returns the labels reverted, newest first.
+    /// If a revert fails or a newer effect is at the top when checked, returns
+    /// an error; already reverted effects stay reverted and the remainder stays
+    /// pending. Concurrent records after that check remain pending.
     pub fn rollback(&self, n: usize) -> anyhow::Result<Vec<String>> {
+        if crate::safety::is_frozen() {
+            anyhow::bail!("frozen mode (SIGIL_FREEZE=1): reverting evolution effects is disabled");
+        }
+        let _rollback = self
+            .rollback_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("rollback lock poisoned"))?;
+        let targets: Vec<_> = {
+            let stack = self.stack.lock().unwrap_or_else(|e| e.into_inner());
+            stack
+                .iter()
+                .rev()
+                .take(if n == 0 { stack.len() } else { n })
+                .cloned()
+                .collect()
+        };
         let mut reverted = Vec::new();
-        loop {
-            // n == 0 rolls back everything; otherwise exactly n.
-            if n > 0 && reverted.len() >= n {
-                break;
-            }
-            match self.rollback_one()? {
-                Some(label) => reverted.push(label),
-                None => break, // nothing left to roll back
-            }
+        for effect in targets {
+            reverted.push(self.revert_effect(&effect)?);
         }
         Ok(reverted)
     }
@@ -149,15 +206,81 @@ impl EffectTracker {
     /// Kept for the pending revert wiring (tests exercise it).
     #[allow(dead_code)]
     pub fn clear(&self) {
-        if let Ok(mut s) = self.stack.lock() {
-            s.clear();
-        }
+        let _rollback = self.rollback_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stack.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_does_not_silently_drop_an_effect_after_stack_poisoning() {
+        let tracker = EffectTracker::new();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = tracker.stack.lock().unwrap();
+            panic!("test poison");
+        });
+        tracker.record(EvolveEffect::new("survives".into(), Box::new(|| Ok(()))));
+        assert_eq!(tracker.pending(), 1);
+        assert_eq!(tracker.rollback_one().unwrap().as_deref(), Some("survives"));
+    }
+
+    #[test]
+    fn rollback_all_does_not_consume_effects_recorded_during_rollback() {
+        let tracker = std::sync::Arc::new(EffectTracker::new());
+        let weak = std::sync::Arc::downgrade(&tracker);
+        tracker.record(EvolveEffect::new(
+            "original".into(),
+            Box::new(move || {
+                weak.upgrade()
+                    .unwrap()
+                    .record(EvolveEffect::new("new".into(), Box::new(|| Ok(()))));
+                Ok(())
+            }),
+        ));
+        assert_eq!(tracker.rollback(0).unwrap(), vec!["original"]);
+        assert_eq!(tracker.labels(), vec!["new"]);
+    }
+
+    #[test]
+    fn rollback_all_stops_when_new_effect_would_break_lifo() {
+        let tracker = std::sync::Arc::new(EffectTracker::new());
+        tracker.record(EvolveEffect::new("old".into(), Box::new(|| Ok(()))));
+        let weak = std::sync::Arc::downgrade(&tracker);
+        tracker.record(EvolveEffect::new(
+            "latest".into(),
+            Box::new(move || {
+                weak.upgrade()
+                    .unwrap()
+                    .record(EvolveEffect::new("new".into(), Box::new(|| Ok(()))));
+                Ok(())
+            }),
+        ));
+        assert!(tracker.rollback(0).is_err());
+        assert_eq!(tracker.labels(), vec!["old", "new"]);
+    }
+
+    #[test]
+    fn failed_inverse_remains_pending_and_can_be_retried() {
+        let tracker = EffectTracker::new();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        tracker.record(EvolveEffect::new(
+            "retry".into(),
+            Box::new(move || {
+                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    anyhow::bail!("transient failure")
+                }
+                Ok(())
+            }),
+        ));
+        assert!(tracker.rollback_one().is_err());
+        assert_eq!(tracker.pending(), 1);
+        assert_eq!(tracker.rollback_one().unwrap().as_deref(), Some("retry"));
+        assert_eq!(tracker.pending(), 0);
+    }
 
     fn tmp(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(

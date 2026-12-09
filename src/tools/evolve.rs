@@ -5,9 +5,9 @@
 //! （tools_dir / refinements.jsonl / harness 文件）—— 非"执行世界"（用户
 //! 项目文件），不走 FsProvider 缝隙（对齐 dsh：seam 覆盖用户世界操作）。
 //!
-//! `create_lua_tool` — the model writes a Lua tool, sigil saves it to
-//! the tools dir and hot-registers it. Next turn (and every turn after)
-//! the new tool is available to every tool-calling model.
+//! `create_lua_tool` — the model stages Lua candidates without executing or
+//! publishing them. Promotion and scripted-tool restoration are unavailable
+//! through model tool calls.
 //!
 //! `improve_harness` — the model edits its own instruction layer
 //! (system prompt / skills), the AHE loop's second mutation surface.
@@ -36,6 +36,52 @@ fn sanitize_name(name: &str) -> String {
         .collect()
 }
 
+/// Protect configured capability roots from static symlink escapes. This is
+/// not a substitute for OS isolation against concurrent path replacement.
+fn checked_asset_path(root: &std::path::Path, path: &std::path::Path) -> anyhow::Result<()> {
+    crate::safety::authorize_write_in(path, &[root.to_path_buf()])?;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            anyhow::bail!("refusing symbolic link capability asset")
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_existing(path: &std::path::Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn restore_effect(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    expected: Option<&str>,
+    previous: Option<&str>,
+) -> anyhow::Result<()> {
+    // Both comparison and restoration are protected by the same directory
+    // lock as forward writes. Bytes detect ordinary conflicts, not ABA.
+    crate::harness::lock::with_dir_lock(root, || {
+        if crate::safety::is_frozen() {
+            anyhow::bail!("frozen mode: effect restoration disabled");
+        }
+        checked_asset_path(root, path)?;
+        if read_existing(path)?.as_deref() != expected {
+            anyhow::bail!("rollback conflict: asset changed since this effect was recorded");
+        }
+        match previous {
+            Some(content) => crate::harness::versions::atomic_write(path, content.as_bytes())?,
+            None => std::fs::remove_file(path)?,
+        }
+        Ok(())
+    })
+}
+
 /// Tool that manages Lua scripted tools at runtime: create, update
 /// (overwrite + hot-refresh), delete, and list.
 pub struct CreateLuaToolTool {
@@ -45,8 +91,14 @@ pub struct CreateLuaToolTool {
     /// Falls back to the XDG default when absent.
     pub harness_dir: Option<std::path::PathBuf>,
     /// Runtime handle to hot-register tools without restart.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub register: RegisterHook,
-    /// Runtime handle to hot-unregister tools without restart.
+    /// Runtime handle to hot-unregister tools without restart. Unused while
+    /// model-directed deletion is refused; kept for the future trusted
+    /// removal entry point ( unconditional allow: the reads land only in
+    /// that future code path, and `cfg_attr(not(test))` would not suppress
+    /// dead_code in test builds ).
+    #[allow(dead_code)]
     pub unregister: UnregisterHook,
 }
 
@@ -57,7 +109,7 @@ impl Tool for CreateLuaToolTool {
     }
 
     fn description(&self) -> &str {
-        "Manage Lua scripted tools: create (default), update (overwrite an existing tool's code), delete (remove a tool), or list (show existing tool names). Write Lua code (with optional -- desc: and -- schema: header comments); sigil saves it to the tools dir and makes it callable by name from the next turn on. Use when a task needs a repeatable operation that the built-in tools don't cover, or to iterate on an existing scripted tool. Your Lua code has a global `host` table with safe helpers: host.read_file(path), host.write_file(path, content), host.env(key), host.list_dir(dir), host.cwd(), host.json_encode(value), host.json_decode(text), host.date(format). FFI is available (require('ffi')) for calling system C libraries. Sandbox: the io/os standard libraries are NOT exposed (use host helpers for file/env/date), and require() only loads built-in modules (ffi, string, table, math, bit, jit, coroutine) — anything else errors. The optional -- schema: comment is validated before the tool is registered: the root must be an object, `type` values must be real JSON Schema types (string/number/integer/boolean/object/array/null), every `required` entry must exist in `properties`, `enum` must be non-empty, and `pattern` must be a compileable regex with no literal whitespace (use \\s). An invalid schema is rejected with an explanation and nothing is written."
+        "Stage Lua scripted tool candidates with create, update, or candidate. Staging does not execute candidate code or publish a tool. No independent evaluation or trusted host promotion entry point is currently available; this tool cannot publish candidates. List shows existing scripted tools. Deletion, promotion and restoration are not available through model tool calls; they require a trusted host entry point. Lua has a host table with file, environment, date and JSON helpers. Default LuaJIT FFI is available and is not a security sandbox."
     }
 
     fn parameters(&self) -> Value {
@@ -66,12 +118,11 @@ impl Tool for CreateLuaToolTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["create", "update", "delete", "list", "candidate", "promote", "rollback"],
-                    "description": "create/update: staged, verified, then promoted (see the verification note); candidate: stage + run the verification battery and report, without promoting; promote: re-run the battery on the newest staged candidate for this name and promote it if it passes; rollback: restore the previous version of a tool; delete: remove; list: names only"
+                    "enum": ["create", "update", "candidate", "list"],
+                    "description": "create/update/candidate stage without executing code. There is currently no independent evaluation or trusted host promotion entry point; this tool cannot publish candidates. Delete, promote and rollback are unavailable to model tool calls; list shows names."
                 },
                 "name": { "type": "string", "description": "Tool name (alphanumeric + underscore; becomes the Lua file name)" },
-                "code": { "type": "string", "description": "Full Lua source. Must return a function(args) -> result. Header comments: -- desc: ..., -- schema: {...}, and at least two -- test: {\"args\": {...}, \"expect\": \"substring\"} lines that a mechanical battery will run before anything goes live" },
-                "force_unverified": { "type": "boolean", "description": "Escape hatch for tools whose behaviour cannot be asserted mechanically (side-effect probes). Skips the battery and writes the tool unverified; the audit log records it as unverified. Default false — prefer writing -- test: cases instead." }
+                "code": { "type": "string", "description": "Full Lua source. Must return a function(args) -> result. Header comments: -- desc: ..., -- schema: {...}, and at least two -- test: {\"args\": {...}, \"expect\": \"substring\"} lines; these author-supplied checks are not independent evaluation" }
             },
             "required": []
         })
@@ -121,15 +172,12 @@ impl Tool for CreateLuaToolTool {
             .clone()
             .unwrap_or_else(crate::harness::default_harness_dir);
 
-        // ---- Automatic evolution chain (candidate → evaluate → promote → rollback).
-        //
-        // Round-3 showed the loop could promote an unsound tool straight into
-        // every future request. These actions put a mechanical battery between
-        // "the model wrote it" and "it is live": stage under
-        // <harness>/evolution/candidates, verify (schema + load + declared
-        // cases, each run twice), then promote with a versioned rollback point,
-        // an Evolution #NNNN report, and an audit line.
-        if matches!(action.as_str(), "candidate" | "promote" | "rollback") {
+        // Staging never executes candidate code. Model-controlled promotion
+        // and restoration are disabled pending an independent trusted path.
+        if matches!(
+            action.as_str(),
+            "candidate" | "promote" | "rollback" | "delete"
+        ) {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
@@ -138,34 +186,28 @@ impl Tool for CreateLuaToolTool {
                 .filter(|n| !n.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("{action} requires a non-empty 'name'"))?;
 
+            if crate::tools::scripted_name_reserved(&name) {
+                anyhow::bail!("tool name '{name}' is reserved for native or MCP tools");
+            }
+
             if action == "rollback" {
-                return crate::harness::lock::with_dir_lock(&self.tools_dir, || {
-                    let out = crate::evolution::rollback(
-                        &harness,
-                        &self.tools_dir,
-                        &name,
-                        &*self.register,
-                    )?;
-                    Ok(ToolOutput { text: out })
-                });
+                anyhow::bail!(
+                    "scripted tool rollback is unavailable to model tool calls; a trusted host restoration entry point is not yet available"
+                );
             }
 
             if action == "promote" {
-                // Re-promote the newest staged candidate for this name: the
-                // battery runs again, so an old pass can never authorise it.
-                let staged = crate::evolution::newest_candidate(&harness, &name)?;
-                return crate::harness::lock::with_dir_lock(&self.tools_dir, || {
-                    let out = crate::evolution::promote(
-                        &harness,
-                        &self.tools_dir,
-                        &staged,
-                        &*self.register,
-                    )?;
-                    Ok(ToolOutput { text: out })
-                });
+                anyhow::bail!(
+                    "promotion is unavailable to model tool calls; independent evaluation and a trusted host promotion entry point are not yet available"
+                );
             }
 
-            // action == "candidate": stage + evaluate + auto-promote on pass.
+            if action == "delete" {
+                anyhow::bail!(
+                    "scripted tool deletion is unavailable to model tool calls; a trusted host removal entry point is not yet available"
+                );
+            }
+            // Staging must not run candidate code in this process.
             let code = args
                 .get("code")
                 .and_then(Value::as_str)
@@ -173,21 +215,11 @@ impl Tool for CreateLuaToolTool {
                 .ok_or_else(|| anyhow::anyhow!("candidate requires non-empty 'code'"))?;
             let staged = crate::evolution::stage(&harness, &name, code)
                 .map_err(|e| anyhow::anyhow!("candidate rejected: {e}"))?;
-            let report = crate::evolution::evaluate(&staged);
-            if !report.passed() {
-                anyhow::bail!(
-                    "candidate {} ({}) failed the verification battery: {}. Nothing was promoted — fix the code or its -- test: cases and retry.",
-                    staged.id,
-                    staged.name,
-                    report.summary()
-                );
-            }
-            return crate::harness::lock::with_dir_lock(&self.tools_dir, || {
-                let out =
-                    crate::evolution::promote(&harness, &self.tools_dir, &staged, &*self.register)?;
-                Ok(ToolOutput {
-                    text: format!("{} [battery: {}]", out, report.summary()),
-                })
+            return Ok(ToolOutput {
+                text: format!(
+                    "candidate {} ({}) staged without execution. Nothing promoted; independent evaluation and a trusted host promotion entry point are not yet available.",
+                    staged.id, staged.name
+                ),
             });
         }
 
@@ -206,34 +238,10 @@ impl Tool for CreateLuaToolTool {
             if safe.is_empty() {
                 anyhow::bail!("tool name must contain alphanumerics");
             }
-            let path = self.tools_dir.join(format!("{safe}.lua"));
-
+            if crate::tools::scripted_name_reserved(&safe) {
+                anyhow::bail!("tool name '{safe}' is reserved for native or MCP tools");
+            }
             match action.as_str() {
-                "delete" => {
-                    if path.exists() {
-                        // Archive before removal so a mistaken delete can
-                        // be restored from the version library.
-                        if let Ok(old) = std::fs::read_to_string(&path) {
-                            crate::harness::versions::backup_and_prune(
-                                &self.tools_dir,
-                                "tools",
-                                &safe,
-                                &old,
-                            );
-                        }
-                        std::fs::remove_file(&path)?;
-                        (self.unregister)(&safe);
-                        Ok(ToolOutput {
-                            text: format!(
-                                "tool '{safe}' deleted and unregistered (previous version archived)."
-                            ),
-                        })
-                    } else {
-                        Ok(ToolOutput {
-                            text: format!("tool '{safe}' does not exist (nothing to delete)."),
-                        })
-                    }
-                }
                 "update" | "create" => {
                     let code = args
                         .get("code")
@@ -258,73 +266,16 @@ impl Tool for CreateLuaToolTool {
                             )
                         })?;
                     }
-                    // Automatic chain: unless the caller explicitly opts out,
-                    // a create/update goes candidate → evaluate → promote, so
-                    // an unverified or failing tool never reaches every future
-                    // request. `force_unverified` keeps the escape hatch for
-                    // tools whose behaviour cannot be asserted mechanically.
-                    let force = args
-                        .get("force_unverified")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if !force {
-                        let staged = crate::evolution::stage(&harness, &safe, code)?;
-                        let report = crate::evolution::evaluate(&staged);
-                        if !report.passed() {
-                            anyhow::bail!(
-                                "{action} rejected — verification battery failed: {}. Nothing was written. Add (or fix) at least two `-- test: {{\"args\": {{...}}, \"expect\": \"...\"}}` header lines; use force_unverified=true only for tools whose behaviour cannot be asserted.",
-                                report.summary()
-                            );
-                        }
-                        let out = crate::evolution::promote(
-                            &harness,
-                            &self.tools_dir,
-                            &staged,
-                            &*self.register,
-                        )?;
-                        return Ok(ToolOutput {
-                            text: format!("{out} [battery: {}]", report.summary()),
-                        });
-                    }
-                    // Persist the tool so it survives restarts (registry also
-                    // hot-registers it for this session).
-                    std::fs::create_dir_all(&self.tools_dir)?;
-                    // Snapshot the previous version on overwrite.
-                    if let Ok(old) = std::fs::read_to_string(&path) {
-                        crate::harness::versions::backup_and_prune(
-                            &self.tools_dir,
-                            "tools",
-                            &safe,
-                            &old,
+                    if args.get("force_unverified").and_then(Value::as_bool) == Some(true) {
+                        anyhow::bail!(
+                            "force_unverified is no longer supported; provide verification cases"
                         );
                     }
-                    std::fs::write(&path, code)?;
-                    (self.register)(&safe, path.clone());
-                    // Audit the bypass: force_unverified is the only road
-                    // around the battery, so it MUST leave a trail — the tool
-                    // description promises exactly this. An unaudited write
-                    // path into the live toolset would make the audit log
-                    // lie by omission.
-                    crate::tools::evolve::record_refinement(
-                        &harness,
-                        &json!({
-                            "ts": crate::harness::versions::now_stamp(),
-                            "action": action,
-                            "asset": "tools",
-                            "name": safe,
-                            "unverified": true,
-                            "id": crate::tools::evolve::refinement_id(&action, code),
-                        }),
-                    );
-                    let verb = if action == "update" {
-                        "updated"
-                    } else {
-                        "created"
-                    };
+                    let staged = crate::evolution::stage(&harness, &safe, code)?;
                     Ok(ToolOutput {
                         text: format!(
-                            "tool '{safe}' {verb} at {} and hot-registered (unverified — no battery ran). Callable by name from the next turn.",
-                            path.display()
+                            "candidate {} ({safe}) staged without execution. Nothing promoted; independent evaluation and a trusted host promotion entry point are not yet available.",
+                            staged.id
                         ),
                     })
                 }
@@ -607,7 +558,7 @@ impl Tool for ImproveHarnessTool {
         let frozen = crate::safety::is_frozen();
         if frozen && !matches!(action, "list_skills" | "list_hooks") {
             return Err(anyhow::anyhow!(
-                "frozen mode (SIGIL_FREEZE=1): improve_harness writes are disabled for this run; list_skills/show remain available"
+                "frozen mode (SIGIL_FREEZE=1): improve_harness writes are disabled for this run; list_skills/list_hooks remain available"
             ));
         }
         // Writes (edit_prompt / add_skill) take the directory lock so
@@ -615,7 +566,7 @@ impl Tool for ImproveHarnessTool {
         // archive → write new" on the harness assets. list_skills is
         // read-only and stays outside the lock. The lock follows the
         // target dir: local writes lock the local dir, global the global.
-        crate::harness::lock::with_dir_lock(&target_dir, || match action {
+        let perform = || match action {
             "edit_prompt" => {
                 let content = args
                     .get("content")
@@ -626,7 +577,9 @@ impl Tool for ImproveHarnessTool {
                 // reviewable (mirrors prime-agent's /refine review).
                 let reason = gated_reason(args)?;
                 let path = target_dir.join("system_prompt.md");
-                let old = std::fs::read_to_string(&path).unwrap_or_default();
+                checked_asset_path(&target_dir, &path)?;
+                let old_file = read_existing(&path)?;
+                let old = old_file.as_deref().unwrap_or_default();
                 // Quality gate: a full prompt replacement must actually
                 // change something and stay substantial.
                 if content.trim().is_empty() {
@@ -644,36 +597,37 @@ impl Tool for ImproveHarnessTool {
                     );
                 }
                 // Snapshot the current prompt before replacing it.
-                if !old.is_empty() {
-                    crate::harness::versions::backup_and_prune(
+                if let Some(old) = old_file.as_deref() {
+                    crate::harness::versions::backup_checked(
                         &target_dir,
                         "prompt",
                         "system_prompt",
-                        &old,
-                    );
+                        old,
+                    )?;
                 }
-                std::fs::write(&path, content)?;
+                crate::harness::versions::atomic_write(&path, content.as_bytes())?;
+                crate::harness::versions::gc(
+                    &target_dir,
+                    "prompt",
+                    "system_prompt",
+                    crate::harness::versions::AUTO_KEEP,
+                );
                 refresh_state();
                 // Cordis P1: register the inverse so this prompt replacement
                 // is revertible at runtime (restore the previous content, or
                 // delete the file if there was none).
                 if let Some(effects) = &self.effects {
                     let p = path.clone();
-                    let prev = if old.is_empty() {
-                        None
-                    } else {
-                        Some(old.clone())
-                    };
+                    let root = target_dir.clone();
+                    let prev = old_file.clone();
+                    let expected = content.to_owned();
                     let ps = self.prompt_state.clone();
                     let hd = self.harness_dir.clone();
                     let ld = self.local_dir.clone();
                     effects.record(crate::revertible::EvolveEffect::new(
                         format!("edit_prompt ({scope}): system_prompt.md"),
                         Box::new(move || {
-                            match prev.as_deref() {
-                                Some(c) => std::fs::write(&p, c)?,
-                                None => std::fs::remove_file(&p)?,
-                            }
+                            restore_effect(&root, &p, Some(&expected), prev.as_deref())?;
                             refresh_prompt_state(&ps, &hd, ld.as_deref());
                             Ok(())
                         }),
@@ -719,6 +673,7 @@ impl Tool for ImproveHarnessTool {
                 let skills_dir = target_dir.join("skills");
                 std::fs::create_dir_all(&skills_dir)?;
                 let path = skills_dir.join(format!("{safe}.md"));
+                checked_asset_path(&target_dir, &path)?;
                 // Quality gate: a skill needs a description header, a
                 // real body, and must not be a no-op rewrite.
                 if content.trim().is_empty() {
@@ -736,7 +691,8 @@ impl Tool for ImproveHarnessTool {
                         "add_skill: content must start with '> short description' as its first line"
                     );
                 }
-                if let Ok(existing) = std::fs::read_to_string(&path)
+                let prev_skill = read_existing(&path)?;
+                if let Some(existing) = prev_skill.as_deref()
                     && existing.trim() == content.trim()
                 {
                     anyhow::bail!(
@@ -745,29 +701,33 @@ impl Tool for ImproveHarnessTool {
                 }
                 // Capture the previous skill content (if any) BEFORE the
                 // write, so the revertible-effect inverse can restore it.
-                let prev_skill = std::fs::read_to_string(&path).ok();
                 // Snapshot the previous version if this skill exists.
                 if let Some(old) = prev_skill.as_deref() {
-                    crate::harness::versions::backup_and_prune(&target_dir, "skills", &safe, old);
+                    crate::harness::versions::backup_checked(&target_dir, "skills", &safe, old)?;
                 }
-                std::fs::write(&path, content)?;
+                crate::harness::versions::atomic_write(&path, content.as_bytes())?;
+                crate::harness::versions::gc(
+                    &target_dir,
+                    "skills",
+                    &safe,
+                    crate::harness::versions::AUTO_KEEP,
+                );
                 refresh_state();
                 // Cordis P1: register the inverse so this skill write is
                 // revertible at runtime (restore the previous skill, or
                 // delete the file if it was newly created).
                 if let Some(effects) = &self.effects {
                     let p = path.clone();
+                    let root = target_dir.clone();
                     let prev = prev_skill.clone();
+                    let expected = content.to_owned();
                     let ps = self.prompt_state.clone();
                     let hd = self.harness_dir.clone();
                     let ld = self.local_dir.clone();
                     effects.record(crate::revertible::EvolveEffect::new(
                         format!("add_skill ({scope}): {safe}.md"),
                         Box::new(move || {
-                            match prev.as_deref() {
-                                Some(c) => std::fs::write(&p, c)?,
-                                None => std::fs::remove_file(&p)?,
-                            }
+                            restore_effect(&root, &p, Some(&expected), prev.as_deref())?;
                             refresh_prompt_state(&ps, &hd, ld.as_deref());
                             Ok(())
                         }),
@@ -886,26 +846,32 @@ impl Tool for ImproveHarnessTool {
                 if action == "delete_hook" {
                     let reason = gated_reason(args)?;
                     let path = hooks_dir.join(format!("{safe}.lua"));
+                    checked_asset_path(&hooks_dir, &path)?;
                     if !path.exists() {
                         anyhow::bail!("delete_hook: hook '{safe}' does not exist");
                     }
                     crate::harness::lock::with_dir_lock(&hooks_dir, || {
                         let old = std::fs::read_to_string(&path)?;
-                        crate::harness::versions::backup_and_prune(
-                            &hooks_dir, "hooks", &safe, &old,
-                        );
+                        crate::harness::versions::backup_checked(&hooks_dir, "hooks", &safe, &old)?;
                         std::fs::remove_file(&path)?;
+                        crate::harness::versions::gc(
+                            &hooks_dir,
+                            "hooks",
+                            &safe,
+                            crate::harness::versions::AUTO_KEEP,
+                        );
                         // Cordis P1: register the inverse so this deletion is
                         // revertible at runtime (re-create the hook file).
                         if let Some(effects) = &self.effects {
                             let p = path.clone();
+                            let root = hooks_dir.clone();
                             let ps = self.prompt_state.clone();
                             let hd = self.harness_dir.clone();
                             let ld = self.local_dir.clone();
                             effects.record(crate::revertible::EvolveEffect::new(
                                 format!("delete_hook: {safe}.lua"),
                                 Box::new(move || {
-                                    std::fs::write(&p, &old)?;
+                                    restore_effect(&root, &p, None, Some(&old))?;
                                     refresh_prompt_state(&ps, &hd, ld.as_deref());
                                     Ok(())
                                 }),
@@ -950,39 +916,45 @@ impl Tool for ImproveHarnessTool {
                     crate::harness::lock::with_dir_lock(&hooks_dir, || {
                         std::fs::create_dir_all(&hooks_dir)?;
                         let path = hooks_dir.join(format!("{safe}.lua"));
-                        if let Ok(old) = std::fs::read_to_string(&path)
+                        checked_asset_path(&hooks_dir, &path)?;
+                        let prev_hook = read_existing(&path)?;
+                        if let Some(old) = prev_hook.as_deref()
                             && old.trim() == content.trim()
                         {
                             anyhow::bail!(
                                 "edit_hook: '{safe}' already has identical content — no change"
                             );
                         }
-                        if let Ok(old) = std::fs::read_to_string(&path) {
-                            crate::harness::versions::backup_and_prune(
-                                &hooks_dir, "hooks", &safe, &old,
-                            );
+                        if let Some(old) = prev_hook.as_deref() {
+                            crate::harness::versions::backup_checked(
+                                &hooks_dir, "hooks", &safe, old,
+                            )?;
                         }
                         // Capture the previous hook content (if any) BEFORE
                         // the write, so the revertible-effect inverse can
                         // restore it.
-                        let prev_hook = std::fs::read_to_string(&path).ok();
-                        std::fs::write(&path, content)?;
+                        crate::harness::versions::atomic_write(&path, content.as_bytes())?;
+                        crate::harness::versions::gc(
+                            &hooks_dir,
+                            "hooks",
+                            &safe,
+                            crate::harness::versions::AUTO_KEEP,
+                        );
                         // Cordis P1: register the inverse so this hook write
                         // is revertible at runtime (restore the previous
                         // hook, or delete the file if it was newly created).
                         if let Some(effects) = &self.effects {
                             let p = path.clone();
+                            let root = hooks_dir.clone();
                             let prev = prev_hook;
+                            let expected = content.to_owned();
                             let ps = self.prompt_state.clone();
                             let hd = self.harness_dir.clone();
                             let ld = self.local_dir.clone();
                             effects.record(crate::revertible::EvolveEffect::new(
                                 format!("edit_hook: {safe}.lua"),
                                 Box::new(move || {
-                                    match prev.as_deref() {
-                                        Some(c) => std::fs::write(&p, c)?,
-                                        None => std::fs::remove_file(&p)?,
-                                    }
+                                    restore_effect(&root, &p, Some(&expected), prev.as_deref())?;
                                     refresh_prompt_state(&ps, &hd, ld.as_deref());
                                     Ok(())
                                 }),
@@ -1009,7 +981,14 @@ impl Tool for ImproveHarnessTool {
                 }
             }
             other => anyhow::bail!("unknown action: {other}"),
-        })
+        };
+        // Hook mutations take their own hooks directory lock inside the
+        // operation. Do not nest it under a possibly identical harness lock.
+        if matches!(action, "edit_hook" | "delete_hook" | "list_hooks") {
+            perform()
+        } else {
+            crate::harness::lock::with_dir_lock(&target_dir, perform)
+        }
     }
 }
 

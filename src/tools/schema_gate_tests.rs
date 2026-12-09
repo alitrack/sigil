@@ -113,15 +113,17 @@ async fn create_accepts_valid_schema_and_writes() {
     let out = tool
         .run(&json!({
             "name": "good",
-            "force_unverified": true,
             "code": concat!(
                 "-- schema: {\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}},\"required\":[\"x\"]}\n",
+                "-- test: {\"args\":{\"x\":\"one\"},\"expect\":\"one\"}\n",
+                "-- test: {\"args\":{\"x\":\"two\"},\"expect\":\"two\"}\n",
                 "return function(args) return args.x end\n"
             )
         }))
         .await
         .expect("valid schema must be accepted");
-    assert!(dir.join("good.lua").exists());
+    assert!(!dir.join("good.lua").exists());
+    assert!(crate::evolution::newest_candidate(&dir, "good").is_ok());
     assert!(out.text.contains("good"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -135,11 +137,12 @@ async fn update_with_bad_schema_preserves_previous_version() {
     // Good v1.
     tool.run(&json!({
         "name": "keeper",
-        "force_unverified": true,
-        "code": "return function() return 'v1' end"
+        "code": "-- test: {\"args\":{},\"expect\":\"v1\"}\n-- test: {\"args\":{\"i\":1},\"expect\":\"v1\"}\nreturn function() return 'v1' end"
     }))
     .await
     .unwrap();
+    let candidate = crate::evolution::newest_candidate(&dir, "keeper").unwrap();
+    crate::evolution::promote(&dir, &dir, &candidate, &*tool.register).unwrap();
     let before = std::fs::read_to_string(dir.join("keeper.lua")).unwrap();
 
     // Bad v2: prose pattern.

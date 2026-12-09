@@ -107,7 +107,7 @@ impl Tool for SkillRollbackTool {
     }
 
     fn description(&self) -> &str {
-        "Restore a harness asset (skill, system prompt, scripted Lua tool, or agent-loop Lua hook) to an archived version. Params: kind (skills | prompt | tools | hooks), name (asset base name), version (the stamp shown by skill_history). Use after a bad edit — the harness self-evolution loop is reversible."
+        "Restore a harness asset (skill, system prompt or agent-loop Lua hook) to an archived version. Scripted tool restoration is unavailable to model tool calls. Params: kind (skills | prompt | hooks), name (asset base name), version (the stamp shown by skill_history). Use after a bad edit — the harness self-evolution loop is reversible."
     }
 
     fn parameters(&self) -> Value {
@@ -116,7 +116,7 @@ impl Tool for SkillRollbackTool {
             "properties": {
                 "kind": {
                     "type": "string",
-                    "enum": ["skills", "prompt", "tools", "hooks"],
+                    "enum": ["skills", "prompt", "hooks"],
                     "description": "Asset kind"
                 },
                 "name": {
@@ -141,6 +141,11 @@ impl Tool for SkillRollbackTool {
             .unwrap_or_default();
         if kind.is_empty() || name.is_empty() || version.is_empty() {
             anyhow::bail!("skill_rollback requires 'kind', 'name' and 'version'");
+        }
+        if kind == "tools" {
+            anyhow::bail!(
+                "scripted tool rollback is unavailable to model tool calls; a trusted host restoration entry point is not yet available"
+            );
         }
         let base = match kind {
             "skills" | "prompt" => &self.harness_dir,
@@ -238,6 +243,9 @@ impl Tool for VersionsGcTool {
     }
 
     async fn run(&self, args: &Value) -> anyhow::Result<ToolOutput> {
+        if crate::safety::is_frozen() {
+            anyhow::bail!("frozen mode (SIGIL_FREEZE=1): version pruning is disabled");
+        }
         let kind = args.get("kind").and_then(Value::as_str).unwrap_or_default();
         let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
         if kind.is_empty() || name.is_empty() {
@@ -264,5 +272,33 @@ impl Tool for VersionsGcTool {
                 ),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frozen_run_cannot_prune_version_history() {
+        let dir = std::env::temp_dir().join(format!("sigil-frozen-gc-{}", std::process::id()));
+        let archives = dir.join("versions/skills");
+        std::fs::create_dir_all(&archives).unwrap();
+        std::fs::write(archives.join("sample.1.md"), "old").unwrap();
+        std::fs::write(archives.join("sample.2.md"), "new").unwrap();
+        let tool = VersionsGcTool {
+            harness_dir: dir.clone(),
+            tools_dir: dir.clone(),
+            hooks_dir: None,
+        };
+        crate::safety::set_test_frozen(Some(true));
+        let result = tool
+            .run(&json!({"kind":"skills", "name":"sample", "keep":1}))
+            .await;
+        crate::safety::set_test_frozen(None);
+        assert!(result.is_err(), "frozen history must not be pruned");
+        assert!(archives.join("sample.1.md").exists());
+        assert!(archives.join("sample.2.md").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

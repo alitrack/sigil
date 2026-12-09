@@ -64,6 +64,7 @@ class OnlineTests(unittest.TestCase):
                 self.assertIn('service.port', kwargs['input'])
                 self.assertNotIn('--resume', command)
                 self.assertNotIn('secret', ' '.join(command))
+                self.assertEqual(kwargs['env']['SIGIL_FREEZE'], '1')
                 session_dir = Path(command[command.index('--sessions-dir') + 1])
                 events = [dict(e='user', text='fixture')]
                 events += [dict(e='tool_call', name=name, args=json.dumps({'path': 'settings.json'}))
@@ -180,6 +181,39 @@ class OnlineTests(unittest.TestCase):
                                            Path('/fake/sigil'), 'fixture', runner=runner)
             self.assertFalse(result['resumable'])
             self.assertEqual(result['score'], 0)
+
+    def test_hidden_home_and_goals_mutations_are_detected(self):
+        module = online()
+        task = module.make_task('test')
+        for relative in ('home/hidden.txt', 'harness/goals.jsonl'):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temp:
+                def runner(command, **kwargs):
+                    state = Path(command[command.index('--sessions-dir') + 1]).parent
+                    events = [dict(e='tool_call', name=name, args=json.dumps({'path': 'settings.json'}))
+                              for name in ('read_file', 'write_file')]
+                    (state / 'sessions' / 'attempt.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+                    (state / relative).write_text('modified')
+                    (kwargs['cwd'] / 'settings.json').write_text(json.dumps(task['expected']))
+                    return subprocess.CompletedProcess(command, 0, '', '')
+                result = module.execute_attempt(task['initial_files'], task, Path(temp) / 'node',
+                                                Path('/fake/sigil'), 'fixture', runner=runner)
+                self.assertFalse(result['resumable'])
+                self.assertEqual(result['score'], 0)
+
+    def test_real_collection_requires_explicit_endpoint_provenance(self):
+        module = online()
+        from dream_core import BASELINE
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / 'sigil'
+            binary.write_bytes(b'fixture binary')
+            with self.assertRaisesRegex(ValueError, 'endpoint'):
+                module.collect_world(Path(temp) / 'world', binary, BASELINE, 'fixture',
+                                     env={}, max_rounds=1)
+            self.assertFalse((Path(temp) / 'world').exists())
+            with self.assertRaisesRegex(ValueError, 'endpoint'):
+                module.execute_attempt(module.make_task('x')['initial_files'], module.make_task('x'),
+                                       Path(temp) / 'attempt', binary, 'fixture', env={})
+            self.assertFalse((Path(temp) / 'attempt').exists())
 
     def test_corrupted_parent_snapshot_stops_without_inventing_a_child(self):
         module = online()

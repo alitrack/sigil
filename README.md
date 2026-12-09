@@ -21,9 +21,11 @@ sigil mcp
 sigil is a terminal coding agent built from scratch in Rust. It speaks the
 OpenAI-compatible chat API, so vLLM, Ollama, llama.cpp, DeepSeek, and every
 OpenAI-compatible endpoint work out of the box. **LuaJIT is embedded in the
-binary** as the evolution engine: the model can write its own Lua tools at
-runtime, hot-register them, and grow the agent's capabilities from within —
-no recompile needed.
+binary** to run installed scripted tools. Model-authored Lua candidates are
+staged without execution and cannot be promoted or restored by model tool
+calls. There is currently no independent evaluator or trusted-host promotion
+entry point. Prompt, skill and hook edits can still be applied directly by the
+model, so they do not yet have an independent evaluation gate.
 
 <details>
 <summary><strong>DREAM exploration and replay</strong> — bounded self-generated task loops; policy preview / collect / compare (preview makes no model calls)</summary>
@@ -204,6 +206,8 @@ versioned rollback, refinement gate, revertible effects — already exist).
 > tokens`). This closes the metrics gap in the rlm/OpenHands
 > comparison — no provider change was needed, only parsing.
 >
+> **Historical release notes:** the behavior described below records past releases; the current Lua candidate restrictions above supersede it.
+>
 > Status: **Phase 60** — parent→child messaging (the other half of
 > rlm `agent_message.send`): `delegate send` queues a message to a
 > sub-agent's inbox (bounded, persisted to meta.json) and every
@@ -307,12 +311,13 @@ file > defaults. `--tools-dir` (Lua tools, default `config dir/sigil/tools/`),
   so instruction hooks can stop loops. Blocking host or native FFI calls
   cannot be preempted by these hooks. `--no-default-features` disables FFI
   and native library loaders.
-- **Self-evolution** — `create_lua_tool`: the model writes Lua, sigil saves
-  and hot-registers it, and it's callable from the next turn — persisted
-  across sessions.
+- **Lua candidates** — `create_lua_tool` stages candidates without running or
+  publishing them. The current binary has no independent evaluation or trusted
+  host promotion entry point; model-triggered tool promotion and rollback are
+  disabled. Previously installed tools can still run.
 - **Harness self-improvement** — `improve_harness`: the model can edit its
-  own `system_prompt.md` (`edit_prompt`) and add skills (`add_skill`) —
-  the instruction layer evolves from within, recompile-free.
+  own `system_prompt.md`, skills and hooks directly. These mutations currently
+  lack an independent candidate-evaluation-promotion gate.
 - **Pre-dream lane** — `sigil predream run|list|approve|reject|schedule`:
   an offline evolution loop inspired by "pre-dreaming". It distills the
   newest session logs into a deterministic digest (consecutive tool
@@ -339,8 +344,9 @@ file > defaults. `--tools-dir` (Lua tools, default `config dir/sigil/tools/`),
   credential-read denylist (`read_file`, Lua `host.read_file` and `host.env`
   refuse key material — `~/.ssh`, `~/.aws`, `~/.netrc`, `*.db` of the proxy,
   and any env var whose name looks like a secret; `SIGIL_READ_ALLOW` exempts a
-  path deliberately), and the freeze switch (`SIGIL_FREEZE=1` refuses every
-  write to the evolution surface). The default build enables LuaJIT **FFI**, so a model-authored
+  path deliberately), and the freeze switch (`SIGIL_FREEZE=1` refuses checked writes to the evolution
+  surface; shell, FFI and external MCP remain outside this boundary). The default
+  build enables LuaJIT **FFI**, so a model-authored
   scripted tool can call any C library — build `--no-default-features` for a
   containment build. In short: sigil assumes the model is trusted to act with
   your privileges. Do not point it at untrusted content with FFI enabled.

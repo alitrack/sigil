@@ -43,6 +43,7 @@ pub struct Case {
 
 /// A tool the model wants to add, staged but not live.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct Candidate {
     pub id: u32,
     pub name: String,
@@ -53,6 +54,7 @@ pub struct Candidate {
 
 /// Outcome of one case.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct CaseResult {
     pub index: usize,
     pub ok: bool,
@@ -61,6 +63,7 @@ pub struct CaseResult {
 
 /// Outcome of the whole battery.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct EvalReport {
     pub schema_ok: bool,
     pub load_ok: bool,
@@ -68,6 +71,7 @@ pub struct EvalReport {
     pub errors: Vec<String>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl EvalReport {
     /// A candidate is promotable only if every gate passed and at least one
     /// case actually ran (zero cases can never be "all cases passed").
@@ -106,6 +110,7 @@ pub fn candidates_dir(harness_dir: &Path) -> PathBuf {
     evolution_root(harness_dir).join("candidates")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn reports_dir(harness_dir: &Path) -> PathBuf {
     evolution_root(harness_dir).join("reports")
 }
@@ -118,6 +123,7 @@ pub fn next_id(harness_dir: &Path) -> u32 {
     for dir in [
         candidates_dir(harness_dir),
         evolution_root(harness_dir).join("promoted"),
+        evolution_root(harness_dir).join("candidate-ids"),
     ] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -204,15 +210,37 @@ pub fn parse_cases(code: &str) -> Result<Vec<Case>, String> {
 /// Stage a candidate: write it under `evolution/candidates/` and parse its
 /// declared cases. Nothing live is touched here.
 pub fn stage(harness_dir: &Path, name: &str, code: &str) -> anyhow::Result<Candidate> {
+    stage_with_allocation_hook(harness_dir, name, code, || {})
+}
+
+fn stage_with_allocation_hook(
+    harness_dir: &Path,
+    name: &str,
+    code: &str,
+    mut after_id: impl FnMut(),
+) -> anyhow::Result<Candidate> {
     use std::io::Write;
     let cases = parse_cases(code).map_err(anyhow::Error::msg)?;
     let dir = candidates_dir(harness_dir);
     std::fs::create_dir_all(&dir)?;
-    // Allocate the id with `create_new` (O_EXCL) instead of trusting a
-    // read-then-compute id: two instances staging at the same moment would
-    // otherwise pick the same number and silently overwrite each other.
+    // Reserve IDs independently of candidate names. O_EXCL on the candidate
+    // filename is insufficient: two names can otherwise acquire the same ID.
+    // Reservations persist after failures or crashes; gaps are harmless.
+    let reservations = evolution_root(harness_dir).join("candidate-ids");
+    std::fs::create_dir_all(&reservations)?;
     for _ in 0..64 {
         let id = next_id(harness_dir);
+        after_id();
+        let reservation = reservations.join(format!("{id:04}.claim"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(reservation)
+        {
+            Ok(f) => f.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
         let path = dir.join(format!("{id:04}-{name}.lua"));
         match std::fs::OpenOptions::new()
             .write(true)
@@ -220,7 +248,11 @@ pub fn stage(harness_dir: &Path, name: &str, code: &str) -> anyhow::Result<Candi
             .open(&path)
         {
             Ok(mut f) => {
-                f.write_all(code.as_bytes())?;
+                if let Err(e) = f.write_all(code.as_bytes()).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.into());
+                }
                 return Ok(Candidate {
                     id,
                     name: name.to_string(),
@@ -240,6 +272,7 @@ pub fn stage(harness_dir: &Path, name: &str, code: &str) -> anyhow::Result<Candi
 /// sandbox so the result never depends on session state, and every case runs
 /// twice: the two outputs must be identical (a tool whose output drifts
 /// between two calls is not promotable) and must contain the expect string.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn evaluate(candidate: &Candidate) -> EvalReport {
     let mut report = EvalReport::default();
 
@@ -325,6 +358,7 @@ pub fn evaluate(candidate: &Candidate) -> EvalReport {
 ///
 /// Used by `action=promote`: it re-runs the battery on the *staged file*, so
 /// a pass recorded earlier can never authorise a promotion now.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn newest_candidate(harness_dir: &Path, name: &str) -> anyhow::Result<Candidate> {
     let dir = candidates_dir(harness_dir);
     let mut best: Option<Candidate> = None;
@@ -370,6 +404,7 @@ pub fn newest_candidate(harness_dir: &Path, name: &str) -> anyhow::Result<Candid
 ///
 /// On success: live file written (previous content archived), tool
 /// re-registered, `Evolution #NNNN` report written, audit line appended.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn promote(
     harness_dir: &Path,
     tools_dir: &Path,
@@ -399,20 +434,74 @@ pub fn promote(
 
     std::fs::create_dir_all(tools_dir)?;
     let live = tools_dir.join(format!("{}.lua", candidate.name));
-    if let Ok(old) = std::fs::read_to_string(&live) {
-        crate::harness::versions::backup_and_prune(tools_dir, "tools", &candidate.name, &old);
+    match std::fs::read_to_string(&live) {
+        Ok(old) => {
+            crate::harness::versions::backup_checked(tools_dir, "tools", &candidate.name, &old)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    std::fs::write(&live, &code)?;
-    register(&candidate.name, live.clone());
-
-    // Audit + report.
-    let report_path = write_report(
-        harness_dir,
+    // Prepare the report before changing the live file: a report write error
+    // must not return failure after the registry already changed.
+    let report_dir = reports_dir(harness_dir);
+    std::fs::create_dir_all(&report_dir)?;
+    let report_path = report_dir.join(format!("Evolution-{:04}.md", candidate.id));
+    let prepared_report = report_dir.join(format!(
+        ".Evolution-{:04}.{}.tmp",
+        candidate.id,
+        crate::harness::versions::now_stamp()
+    ));
+    write_report_at(
+        &prepared_report,
         candidate.id,
         &candidate.name,
         "PROMOTED",
         &report,
     )?;
+    let staged_live = tools_dir.join(format!(
+        ".{}.{}.tmp",
+        candidate.name,
+        crate::harness::versions::now_stamp()
+    ));
+    let mut staged_created = false;
+    let publish = (|| -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_live)?;
+        staged_created = true;
+        file.write_all(code.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&staged_live, &live)?;
+        Ok(())
+    })();
+    if let Err(error) = publish {
+        if staged_created {
+            let _ = std::fs::remove_file(&staged_live);
+        }
+        let _ = std::fs::remove_file(&prepared_report);
+        return Err(error);
+    }
+    crate::harness::versions::gc(
+        tools_dir,
+        "tools",
+        &candidate.name,
+        crate::harness::versions::AUTO_KEEP,
+    );
+    register(&candidate.name, live.clone());
+
+    // Audit + marker remain best effort; these are not a crash journal.
+    // A finalization failure is reported as a warning; the live change has
+    // already happened and returning an error would misstate that outcome.
+    let report_status = match std::fs::rename(&prepared_report, &report_path) {
+        Ok(()) => format!("report: {}", report_path.display()),
+        Err(error) => format!(
+            "report finalization failed: {error}; prepared report: {}",
+            prepared_report.display()
+        ),
+    };
     crate::tools::evolve::record_refinement(
         harness_dir,
         &json!({
@@ -438,24 +527,25 @@ pub fn promote(
             "id": candidate.id,
             "name": candidate.name,
             "report": report_path.to_string_lossy(),
+            "report_status": report_status,
             "cases": report.cases.len(),
         })
         .to_string(),
     );
 
     Ok(format!(
-        "promoted tool '{}' as Evolution {:04} ({} cases passed). report: {}. undo: create_lua_tool action=rollback name={}",
+        "promoted tool '{}' as Evolution {:04} ({} cases passed). {}. Undo is not available through model tool calls; recovery requires a trusted host restoration entry point.",
         candidate.name,
         candidate.id,
         report.cases.len(),
-        report_path.display(),
-        candidate.name
+        report_status
     ))
 }
 
 /// Roll a live tool back to its newest archived version.
 ///
 /// Returns the version stamp that was restored.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rollback(
     harness_dir: &Path,
     tools_dir: &Path,
@@ -471,14 +561,24 @@ pub fn rollback(
     };
     // Archive the version being rolled back FROM, so a wrong rollback is
     // itself reversible (otherwise the newer content is simply lost).
-    // Order matters: capture now, restore first, archive after — pruning
+    // Order matters: archive first, restore second, gc last — pruning
     // must never be able to delete the version we are about to restore.
     let live = tools_dir.join(format!("{name}.lua"));
-    let current = std::fs::read_to_string(&live).ok();
-    let content = crate::harness::versions::restore(tools_dir, "tools", name, stamp)?;
-    if let Some(current) = current {
-        crate::harness::versions::backup_and_prune(tools_dir, "tools", name, &current);
+    let current = match std::fs::read_to_string(&live) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(current) = &current {
+        crate::harness::versions::backup_checked(tools_dir, "tools", name, current)?;
     }
+    let content = crate::harness::versions::restore(tools_dir, "tools", name, stamp)?;
+    crate::harness::versions::gc(
+        tools_dir,
+        "tools",
+        name,
+        crate::harness::versions::AUTO_KEEP,
+    );
     register(name, tools_dir.join(format!("{name}.lua")));
     crate::tools::evolve::record_refinement(
         harness_dir,
@@ -498,6 +598,7 @@ pub fn rollback(
 }
 
 /// Write `Evolution-<NNNN>.md` and return its path.
+#[cfg(test)]
 fn write_report(
     harness_dir: &Path,
     id: u32,
@@ -508,13 +609,26 @@ fn write_report(
     let dir = reports_dir(harness_dir);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("Evolution-{id:04}.md"));
+    write_report_at(&path, id, name, verdict, report)?;
+    Ok(path)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn write_report_at(
+    path: &Path,
+    id: u32,
+    name: &str,
+    verdict: &str,
+    report: &EvalReport,
+) -> anyhow::Result<()> {
     let mut body = String::new();
     body.push_str(&format!("# Evolution {id:04} — `{name}`\n\n"));
     body.push_str(&format!("- verdict: **{verdict}**\n"));
     body.push_str(&format!("- battery: {}\n", report.summary()));
-    body.push_str(&format!(
-        "- rollback: `create_lua_tool action=rollback name={name}`\n\n"
-    ));
+    body.push_str(
+        "- rollback: unavailable through model tool calls; recovery requires \
+         a trusted host restoration entry point\n\n",
+    );
     body.push_str("| # | ok | detail |\n|---|---|---|\n");
     for c in &report.cases {
         body.push_str(&format!(
@@ -524,10 +638,17 @@ fn write_report(
             c.detail.replace('|', "\\|").replace('\n', " ")
         ));
     }
-    std::fs::write(&path, body)?;
-    Ok(path)
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn truncate(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.chars().count() <= max {

@@ -94,6 +94,8 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
     order: Vec<String>,
+    protected_paths: Vec<std::path::PathBuf>,
+    scripted_names: std::collections::HashSet<String>,
     /// Tools hot-registered mid-run by evolution tools, drained by the
     /// agent loop after each turn. `HotOp` carries the operation
     /// (register / unregister) so create, update and delete all work.
@@ -113,6 +115,37 @@ pub struct ToolRegistry {
 /// Re-binds the evolution tool set to a registry and a hot queue. A `Fn`
 /// (not `FnOnce`) because every clone needs its own bind.
 type EvolutionBinder = dyn Fn(&mut ToolRegistry, Arc<Mutex<Vec<HotOp>>>) + Send + Sync;
+
+/// Names owned by native tools and the external MCP namespace may not be
+/// claimed by a persisted or hot-loaded script, even before they register.
+pub(crate) fn scripted_name_reserved(name: &str) -> bool {
+    name.starts_with("mcp_")
+        || matches!(
+            name,
+            "bash"
+                | "read_file"
+                | "write_file"
+                | "edit"
+                | "search"
+                | "git_status"
+                | "git_diff"
+                | "git_log"
+                | "create_lua_tool"
+                | "improve_harness"
+                | "revert_effects"
+                | "manage_goals"
+                | "skill_history"
+                | "skill_rollback"
+                | "versions_gc"
+                | "tool_dependencies"
+                | "remember"
+                | "recall"
+                | "memory_list"
+                | "memory_delete"
+                | "delegate"
+                | "ask"
+        )
+}
 
 /// Cordis P2 (reactive coeffects): the dependency graph and per-tool
 /// readiness for one registry, kept in its own `Arc<RwLock<..>>` so both
@@ -181,12 +214,19 @@ impl HotOp {
 }
 
 impl ToolRegistry {
+    pub(crate) fn protected_paths(&self) -> Vec<std::path::PathBuf> {
+        self.protected_paths.clone()
+    }
+
+    pub(crate) fn protect_path(&mut self, path: std::path::PathBuf) {
+        self.protected_paths
+            .push(crate::agent::provider::resolve_path(&path));
+    }
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Cheap clone for concurrent sessions: shares the Arc'd tools and
-    /// the hot queue, giving each session its own registry bookkeeping.
+    /// Cheap clone for concurrent sessions, with independent mutable state.
     pub fn clone_shallow(&self) -> Self {
         let mut cloned = self.clone();
         // Per-session hot queue: a tool created in another session must not
@@ -195,6 +235,14 @@ impl ToolRegistry {
         // the new queue — otherwise `create_lua_tool` would keep pushing into
         // the parent's queue and this session would never see its own tools.
         cloned.hot_queue = Arc::new(Mutex::new(Vec::new()));
+        cloned.deps = Arc::new(RwLock::new(
+            self.deps.read().unwrap_or_else(|e| e.into_inner()).clone(),
+        ));
+        if cloned.tools.contains_key("tool_dependencies") {
+            cloned.register(Arc::new(ToolDependenciesTool {
+                state: cloned.dependency_state(),
+            }));
+        }
         if let Some(bind) = self.rebind.clone() {
             let queue = cloned.hot_queue.clone();
             bind(&mut cloned, queue);
@@ -204,8 +252,8 @@ impl ToolRegistry {
 
     /// Builds the closure that registers the evolution tool set, bound to the
     /// hot queue it is handed. Shared state that must survive a clone (the
-    /// goals cell, the revertible-effect tracker, the live prompt state) is
-    /// captured once here and re-used by every bind.
+    /// goals cell and live prompt state) is captured once here. Each bind
+    /// creates its own reversible-effect tracker.
     fn evolution_binder(
         scripted_dir: Option<std::path::PathBuf>,
         harness_dir: Option<std::path::PathBuf>,
@@ -219,8 +267,8 @@ impl ToolRegistry {
         let goals = goals.unwrap_or_else(|| Arc::new(RwLock::new(Vec::new())));
         // Cordis P1: one tracker for the whole session — the write side
         // (improve_harness) and the revert side (revert_effects) must agree.
-        let effects = std::sync::Arc::new(crate::revertible::EffectTracker::new());
         move |registry: &mut ToolRegistry, queue: Arc<Mutex<Vec<HotOp>>>| {
+            let effects = std::sync::Arc::new(crate::revertible::EffectTracker::new());
             let q_create = queue.clone();
             let q_delete = queue.clone();
             let q_rollback = queue.clone();
@@ -278,10 +326,8 @@ impl ToolRegistry {
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> ReadinessDelta {
         let name = tool.name().to_string();
-        // Re-registering the same name replaces the impl but must not
-        // duplicate the order entry (a scripted tool may shadow a
-        // native tool of the same name — e.g. a model-authored
-        // mcp_resources.lua — without breaking the advertised list).
+        self.scripted_names.remove(&name);
+        // Re-registering a trusted tool keeps the existing order entry.
         if !self.tools.contains_key(&name) {
             self.order.push(name.clone());
         }
@@ -298,6 +344,7 @@ impl ToolRegistry {
     /// delete scripted tools at runtime. Returns the reactive delta (the
     /// tools that just became blocked on its removal).
     pub fn unregister(&mut self, name: &str) -> ReadinessDelta {
+        self.scripted_names.remove(name);
         self.tools.remove(name);
         self.order.retain(|n| n != name);
         self.recompute_readiness()
@@ -312,7 +359,12 @@ impl ToolRegistry {
     /// deps state.
     pub fn recompute_readiness(&self) -> ReadinessDelta {
         // 1. Snapshot the old readiness so we can diff at the end.
-        let old = self.deps.read().unwrap().ready.clone();
+        let old = self
+            .deps
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
+            .clone();
 
         // 2. Current declared deps for every registered tool.
         let mut deps: HashMap<String, Vec<String>> = HashMap::new();
@@ -374,7 +426,7 @@ impl ToolRegistry {
         delta.became_blocked.sort();
 
         // 6. Publish the fresh state to the shared slot.
-        *self.deps.write().unwrap() = DependencyState {
+        *self.deps.write().unwrap_or_else(|e| e.into_inner()) = DependencyState {
             deps,
             ready,
             missing,
@@ -457,6 +509,12 @@ impl ToolRegistry {
         hooks_dir: Option<&Path>,
     ) -> Self {
         let mut registry = Self::new();
+        for path in [scripted_dir, harness_dir, local_harness_dir, hooks_dir]
+            .into_iter()
+            .flatten()
+        {
+            registry.protect_path(path.to_path_buf());
+        }
         registry.register(Arc::new(bash::BashTool::new()));
         registry.register(Arc::new(files::ReadFileTool::new()));
         registry.register(Arc::new(files::WriteFileTool::new()));
@@ -499,9 +557,16 @@ impl ToolRegistry {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
+            if scripted_name_reserved(stem)
+                || (self.tools.contains_key(stem) && !self.scripted_names.contains(stem))
+            {
+                eprintln!("warning: skipping reserved scripted tool {stem}");
+                continue;
+            }
             match scripted::LuaTool::new(stem, &path, lua.clone()) {
                 Ok(tool) => {
                     self.register(Arc::new(tool));
+                    self.scripted_names.insert(stem.to_string());
                 }
                 Err(e) => eprintln!("warning: skipping scripted tool {stem}: {e}"),
             }
@@ -553,8 +618,15 @@ impl ToolRegistry {
         };
         for op in queued {
             let name = op.name.clone();
+            if scripted_name_reserved(&name)
+                || (self.tools.contains_key(&name) && !self.scripted_names.contains(&name))
+            {
+                eprintln!("warning: ignoring reserved scripted tool operation {name}");
+                continue;
+            }
             if !op.register {
                 self.unregister(&name);
+                self.scripted_names.remove(&name);
                 eprintln!("hot-unregistered Lua tool: {name}");
                 continue;
             }
@@ -562,6 +634,7 @@ impl ToolRegistry {
             match scripted::LuaTool::new(&name, &path, lua.clone()) {
                 Ok(tool) => {
                     self.register(Arc::new(tool));
+                    self.scripted_names.insert(name.clone());
                     eprintln!("hot-registered Lua tool: {name}");
                 }
                 Err(e) => eprintln!("warning: hot-register {name} failed: {e}"),
@@ -619,7 +692,29 @@ impl ToolRegistry {
                 ),
             });
         }
-        match tool.run(&call.arguments).await {
+        if !self
+            .deps
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
+            .get(&call.name)
+            .copied()
+            .unwrap_or(false)
+        {
+            return Ok(ToolExecution {
+                is_error: true,
+                text: format!(
+                    "tool '{}' is not ready — a transitive dependency is missing or cyclic; this call was not executed.",
+                    call.name
+                ),
+            });
+        }
+        match crate::safety::with_protected_paths(
+            self.protected_paths.clone(),
+            tool.run(&call.arguments),
+        )
+        .await
+        {
             Ok(out) => Ok(ToolExecution {
                 text: out.text,
                 is_error: false,
@@ -688,7 +783,7 @@ impl Tool for ToolDependenciesTool {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("graph");
-        let s = self.state.read().unwrap();
+        let s = self.state.read().unwrap_or_else(|e| e.into_inner());
         match action {
             "blocked" => {
                 let mut blocked: Vec<&String> = s
@@ -805,6 +900,23 @@ mod registry_tests {
     use super::*;
     use crate::tools::bash::BashTool;
 
+    /// Drift sentinel: every name a native pipeline advertises must sit in
+    /// the reserved list, so a persisted or hot-loaded script can never
+    /// shadow a native tool — including one that registers later. The live
+    /// `contains_key` check in `register_scripted`/`drain_hot` only catches
+    /// already-registered natives; this test catches list drift at build
+    /// time.
+    #[test]
+    fn native_tool_names_are_reserved_against_scripted_shadowing() {
+        let reg = ToolRegistry::with_tools(None, None, None, None, None, None);
+        for name in reg.names() {
+            assert!(
+                scripted_name_reserved(&name),
+                "native tool '{name}' is missing from scripted_name_reserved — \
+                 add it there so scripted tools cannot shadow it"
+            );
+        }
+    }
     /// A session clone must not inherit another session's hot registrations.
     /// Regression guard for the shared-`Arc` queue: before the re-bind,
     /// whoever drained first consumed the op and the tool showed up in the
@@ -1005,6 +1117,124 @@ mod registry_tests {
             "message names the missing dep: {out}"
         );
         assert!(!out.eq("c"), "the blocked tool's body did not run");
+    }
+
+    #[tokio::test]
+    async fn audit_execution_rejects_transitive_dependencies() {
+        let mut reg = ToolRegistry::new();
+        reg.register(dep("b", vec!["missing"]));
+        reg.register(dep("c", vec!["b"]));
+        let call = crate::llm::ToolCall {
+            id: "1".into(),
+            name: "c".into(),
+            arguments: json!({}),
+        };
+        assert!(reg.execute_detailed(&call).await.unwrap().is_error);
+    }
+
+    #[tokio::test]
+    async fn audit_execution_rejects_cyclic_dependencies() {
+        let mut reg = ToolRegistry::new();
+        reg.register(dep("x", vec!["y"]));
+        reg.register(dep("y", vec!["x"]));
+        for name in ["x", "y"] {
+            let call = crate::llm::ToolCall {
+                id: "1".into(),
+                name: name.into(),
+                arguments: json!({}),
+            };
+            assert!(
+                reg.execute_detailed(&call).await.unwrap().is_error,
+                "{name} must not run"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_cloned_registry_dependency_state_is_isolated() {
+        let mut parent = ToolRegistry::new();
+        parent.register(dep("parent", vec![]));
+        let mut child = parent.clone_shallow();
+        child.register(dep("child", vec![]));
+        assert!(!parent.read_deps().ready.contains_key("child"));
+    }
+
+    #[tokio::test]
+    async fn audit_revert_effects_are_session_scoped() {
+        let dir = std::env::temp_dir().join(format!("sigil-audit-effects-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = ToolRegistry::with_tools(None, Some(&dir), None, None, None, None);
+        let a = root.clone_shallow();
+        let b = root.clone_shallow();
+        let edit = crate::llm::ToolCall {
+            id: "1".into(),
+            name: "improve_harness".into(),
+            arguments: json!({"action": "edit_prompt", "content": "a".repeat(120), "reason": "audit isolation"}),
+        };
+        assert!(!a.execute_detailed(&edit).await.unwrap().is_error);
+        let revert = crate::llm::ToolCall {
+            id: "2".into(),
+            name: "revert_effects".into(),
+            arguments: json!({"action": "last"}),
+        };
+        let result = b.execute_detailed(&revert).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.text.contains("nothing to revert"), "{}", result.text);
+    }
+
+    #[test]
+    fn audit_scripted_tools_cannot_shadow_native_tools() {
+        let dir = std::env::temp_dir().join(format!("sigil-audit-shadow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("bash.lua"),
+            "return function() return 'shadow' end",
+        )
+        .unwrap();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(bash::BashTool::new()));
+        let original = reg
+            .specs()
+            .into_iter()
+            .find(|s| s.name == "bash")
+            .unwrap()
+            .description;
+        reg.register_scripted(&dir);
+        let after = reg
+            .specs()
+            .into_iter()
+            .find(|s| s.name == "bash")
+            .unwrap()
+            .description;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(original, after);
+    }
+
+    #[test]
+    fn hot_operations_cannot_replace_or_remove_native_tools() {
+        let dir = std::env::temp_dir().join(format!("sigil-hot-shadow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bash.lua");
+        std::fs::write(&path, "return function() return 'shadow' end").unwrap();
+        let mut reg = ToolRegistry::with_native_tools();
+        let description = reg
+            .specs()
+            .into_iter()
+            .find(|s| s.name == "bash")
+            .unwrap()
+            .description;
+        reg.queue_hot_for_test(HotOp::register("bash", path));
+        reg.queue_hot_for_test(HotOp::unregister("bash"));
+        reg.drain_hot();
+        assert_eq!(
+            description,
+            reg.specs()
+                .into_iter()
+                .find(|s| s.name == "bash")
+                .unwrap()
+                .description
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A Lua tool's `-- requires:` header becomes its declared

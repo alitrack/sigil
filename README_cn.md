@@ -20,8 +20,10 @@ sigil mcp
 
 sigil 是用 Rust 从零开发的终端 coding agent。它说 OpenAI 兼容的 chat API，
 所以 vLLM、Ollama、llama.cpp、DeepSeek 和任意 OpenAI 兼容端点开箱即用。
-**LuaJIT 已嵌入二进制**作为进化引擎：模型可以在运行时编写自己的 Lua
-工具、热注册、从内部成长 agent 能力——无需重新编译。
+**LuaJIT 已嵌入二进制**，用于运行已安装的脚本工具。模型编写的 Lua
+候选只会暂存，不会执行；模型工具调用不能晋升或恢复脚本。当前没有独立
+评估器或可信宿主晋升入口。模型仍可直接修改 prompt、技能和 hook，这些
+修改尚无独立评估门。
 
 <details>
 <summary><strong>DREAM 探索与重放</strong> — 有界自生成任务循环；策略 preview / collect / compare（preview 无模型调用）</summary>
@@ -167,6 +169,8 @@ Qwen3.8-27B）、同一任务、同一套断言。
 > 显示（如 `10598 prompt + 328 completion tokens`）。rlm/OpenHands 对照的
 > metrics 缺口由此关闭——不需要 provider 改动，只差解析。
 >
+> **历史发布说明：**以下内容记录过去的版本；当前 Lua 候选限制以上文为准。
+>
 > 状态：**Phase 60** — 父→子消息（rlm `agent_message.send` 的另一半）：
 > `delegate send` 把消息排入子代理 inbox（限长、持久化到 meta.json），
 > 每个子代理获得 `check_parent_messages` 工具 + 注入的
@@ -255,11 +259,11 @@ llama.cpp、DeepSeek 等。配置文件位于平台配置目录
   指令预算限制。禁用 JIT 执行以保证指令钩子能终止循环；钩子无法抢占
   阻塞的宿主调用或原生 FFI 调用。`--no-default-features` 同时禁用 FFI
   和原生库加载器。
-- **自进化** — `create_lua_tool`：模型写 Lua → sigil 落盘并热注册 →
-  下一轮即可调用，跨会话持久。
+- **Lua 候选** — `create_lua_tool` 仅暂存候选，不执行或发布。当前二进制
+  没有独立评估或可信宿主晋升入口；模型不能晋升或回滚脚本工具。已安装
+  的工具仍可运行。
 - **Harness 自我改进** — `improve_harness`：模型可编辑自己的
-  `system_prompt.md`（`edit_prompt`）和新增技能（`add_skill`）——
-  指令层从内部进化，免重编译。
+  `system_prompt.md`、技能和 hook；这些直接写入尚无独立候选评估晋升门。
 - **Pre-dream lane（预做梦通道）** — `sigil predream run|list|approve|reject|schedule`：
   离线进化回路。从最近的会话日志蒸馏出确定性信号摘要（连续工具失败、
   同参重复调用、审批否决——每条带 `会话:行号` 证据），让模型**以纯文本**
@@ -281,7 +285,8 @@ llama.cpp、DeepSeek 等。配置文件位于平台配置目录
   （`read_file`、Lua `host.read_file`、`host.env` 拒绝钥匙材料——`~/.ssh`、
   `~/.aws`、`~/.netrc`、代理的 `*.db`，以及任何名字像密钥的环境变量；
   `SIGIL_READ_ALLOW` 可显式豁免某个路径）与冻结开关
-  （`SIGIL_FREEZE=1` 拒绝一切对进化面的写入）。默认构建开启 LuaJIT
+  （`SIGIL_FREEZE=1` 拒绝受检查的进化面写入；shell、FFI 和外部 MCP 不受该
+  边界约束）。默认构建开启 LuaJIT
   **FFI**，模型自写的脚本工具可以调用任意 C 库 —— 需要隔离请用
   `--no-default-features` 构建。一句话：sigil 假设模型被信任、可代表你
   行动；不要在开启 FFI 的情况下把不可信内容喂给它。

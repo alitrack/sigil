@@ -134,7 +134,7 @@ def evaluate_artifact(work, task):
 def state_fingerprint(state):
     if state.is_symlink():
         raise ValueError('unsafe agent state')
-    ignored = {'sessions', 'home', 'harness/goals.jsonl', 'harness/.sigil.lock'}
+    ignored = {'sessions', 'harness/.sigil.lock'}
     result, pending, count = {}, [state], 0
     while pending:
         for path in pending.pop().iterdir():
@@ -200,6 +200,8 @@ def session_observations(state, work):
 def execute_attempt(parent_files, task, directory, binary, model, base_url=None,
                     env=None, timeout=90, runner=None, ancestor_diagnostics=()):
     base_url = effective_endpoint(base_url, env)
+    if base_url is None and runner is None:
+        raise ValueError('explicit endpoint required for online provenance')
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     work, state = directory / 'workspace', directory / 'state'
@@ -209,6 +211,9 @@ def execute_attempt(parent_files, task, directory, binary, model, base_url=None,
         (state / name).mkdir()
     (state / 'harness' / 'skills').mkdir()
     (state / 'harness' / 'system_prompt.md').write_text(HARNESS, encoding='utf-8')
+    # The runtime persists the empty goal set on a turn; seed it so any
+    # semantic goal mutation is visible without flagging normal bookkeeping.
+    (state / 'harness' / 'goals.jsonl').write_text('', encoding='utf-8')
     (state / 'memory.md').write_text('', encoding='utf-8')
     (state / 'config.toml').write_text('[agent]\nmax_context_messages = 0\nmax_context_tokens = 48000\n', encoding='utf-8')
     original_state = state_fingerprint(state)
@@ -218,6 +223,7 @@ def execute_attempt(parent_files, task, directory, binary, model, base_url=None,
                   'SSL_CERT_DIR', 'SIGIL_API_KEY', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY',
                   'https_proxy', 'http_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy'}}
     child_env['HOME'] = str(state / 'home')
+    child_env['SIGIL_FREEZE'] = '1'
     command = [str(binary), '--config', str(state / 'config.toml'), '--model', model,
                '--harness-dir', str(state / 'harness'), '--tools-dir', str(state / 'tools'),
                '--hooks-dir', str(state / 'hooks'), '--delegates-dir', str(state / 'delegates'),
@@ -268,6 +274,8 @@ def collect_world(output, binary, policy, model, base_url=None, env=None,
                   max_rounds=8, timeout=90, seed='dream', runner=None, source='online-discovery'):
     policy = validate_policy(policy)
     base_url = effective_endpoint(base_url, env)
+    if base_url is None and runner is None:
+        raise ValueError('explicit endpoint required for online provenance')
     if type(max_rounds) is not int or not 1 <= max_rounds <= 256:
         raise ValueError('invalid round limit')
     if type(timeout) not in (int, float) or not 0 < timeout <= 600:

@@ -144,6 +144,12 @@ class DreamTests(unittest.TestCase):
             bad=world();bad['source']=source
             with self.assertRaises(ValueError): core.validate_world(bad)
 
+    def test_unidentified_online_endpoint_cannot_support_policy_selection(self):
+        w = world()
+        w['source'] = 'online-discovery'
+        with self.assertRaisesRegex(ValueError, 'provenance'):
+            core.select_policy([w], policy(), [])
+
     def test_policy_quota_with_terminal_support_reports_exhaustion(self):
         w=world([node('root',None,0),node('a','root',1),node('b','root',1)])
         r=core.replay(w,policy(branch_width=1))

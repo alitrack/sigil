@@ -172,9 +172,13 @@ workspace (escalation fails closed without an approval channel), so
   EDG ended up with five P0 bypasses. Sub-agents inherit it by running
   `run_messages`.
 - **Write scope**: `write_file` goes through `safety::authorize_write`, which
-  confines model-directed writes to the workspace, the temp dir and sigil's
-  state dirs (`SIGIL_WRITE_ROOTS` extends it). Escapes via `..`, absolute
-  paths outside the roots and sibling-prefix lookalikes are refused.
+  confines model-directed writes to the workspace and the temp dir
+  (`SIGIL_WRITE_ROOTS` extends it). Sigil's state dirs (`config_dir()/sigil`,
+  `~/.sigil`) and configured capability paths (scripted tools, harness, hooks,
+  memory) are *protected*: generic writes there are always refused and only
+  the dedicated mutation tools may touch them — even when re-added via
+  `SIGIL_WRITE_ROOTS`. Escapes via `..`, absolute paths outside the roots and
+  sibling-prefix lookalikes are refused.
 - **Hot registration is process-shared — one known limit**: evolution tools
   push `HotOp`s into the `hot_queue` they captured at `with_tools()` time, and
   that `Arc` is inherited by every `clone_shallow()` (sub-agents, MCP server,

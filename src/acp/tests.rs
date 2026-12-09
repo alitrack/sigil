@@ -186,6 +186,7 @@ mod acp_tests {
     #[tokio::test]
     async fn turn_error_becomes_jsonrpc_error() {
         let mut s = AcpState::new();
+        s.sessions.insert("x".into(), Default::default());
         s.turn = Some(Arc::new(
             |_sid: String, _p: String, _h: Vec<crate::llm::provider::ChatMessage>| {
                 let fut = async move {
@@ -223,12 +224,7 @@ mod acp_tests {
         )
         .await
         .unwrap();
-        match &outs[0] {
-            Out::Response {
-                result: Some(r), ..
-            } => assert_eq!(r["cancelled"], true),
-            _ => panic!("expected response"),
-        }
+        assert!(matches!(&outs[0], Out::Response { error: Some(_), .. }));
         let outs = handle_message(
             &mut s,
             &json!({ "jsonrpc": "2.0", "id": 7, "method": "ping", "params": {} }),
@@ -304,6 +300,7 @@ mod acp_tests {
         // `agent/request.input`, and the turn resumes with the answer
         // woven into its output.
         let mut s = AcpState::new();
+        s.sessions.insert("x".into(), Default::default());
         let rx = s.register_input("req-2".to_string());
         let rx_slot: Arc<std::sync::Mutex<Option<_>>> = Arc::new(std::sync::Mutex::new(Some(rx)));
         let rx_slot2 = rx_slot.clone();
@@ -784,4 +781,231 @@ async fn completed_turn_releases_session_guard() {
     .await
     .unwrap();
     assert!(matches!(out[0], Out::Response { error: None, .. }));
+}
+
+#[tokio::test]
+async fn session_registry_retains_effects_between_turns_but_isolates_sessions() {
+    use crate::tools::ToolRegistry;
+    let dir = std::env::temp_dir().join(format!("sigil-acp-registry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = ToolRegistry::with_tools(None, Some(&dir), None, None, None, None);
+    let registries = crate::acp::SessionRegistries::default();
+    let call = |name: &str, arguments| crate::llm::ToolCall {
+        id: "call".into(),
+        name: name.into(),
+        arguments,
+    };
+    {
+        let a = registries.checkout("a", &base);
+        let result = a.execute_detailed(&call("improve_harness", json!({"action":"edit_prompt", "content":"a".repeat(120), "reason":"test session isolation"}))).await.unwrap();
+        assert!(!result.is_error, "{}", result.text);
+    }
+    {
+        let b = registries.checkout("b", &base);
+        let result = b
+            .execute_detailed(&call("revert_effects", json!({"action":"last"})))
+            .await
+            .unwrap();
+        assert!(result.text.contains("nothing to revert"), "{}", result.text);
+    }
+    {
+        let a = registries.checkout("a", &base);
+        let result = a
+            .execute_detailed(&call("revert_effects", json!({"action":"last"})))
+            .await
+            .unwrap();
+        assert!(result.text.contains("reverted:"), "{}", result.text);
+    }
+    registries.remove("a");
+    let a = registries.checkout("a", &base);
+    let result = a
+        .execute_detailed(&call("revert_effects", json!({"action":"last"})))
+        .await
+        .unwrap();
+    assert!(result.text.contains("nothing to revert"), "{}", result.text);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn prompt_rejects_unknown_session_without_starting_a_turn() {
+    let mut state = fake_state();
+    let out = handle_message(
+        &mut state,
+        &json!({"id":1,"method":"agent/session.prompt","params":{"sessionId":"unknown","prompt":[]}}),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&out[0], Out::Response { error: Some(_), .. }));
+    assert!(state.active_turns.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn closing_session_discards_session_registry() {
+    let mut state = fake_state();
+    let out = handle_message(
+        &mut state,
+        &json!({"id": 1, "method": "agent/session/new", "params": {}}),
+    )
+    .await
+    .unwrap();
+    let session = session_id_of(&out[0]);
+    {
+        let _lease = state
+            .registries
+            .checkout(&session, &crate::tools::ToolRegistry::new());
+    }
+    assert!(state.registries.0.lock().unwrap().contains_key(&session));
+    handle_message(
+        &mut state,
+        &json!({"id": 2, "method": "agent/session.close", "params": {"sessionId": session}}),
+    )
+    .await
+    .unwrap();
+    assert!(!state.registries.0.lock().unwrap().contains_key(&session));
+}
+
+#[tokio::test]
+async fn cancel_does_not_claim_to_stop_an_active_session() {
+    let mut state = AcpState::new();
+    state.turn = Some(Arc::new(|_, _, _| Box::pin(std::future::pending())));
+    let out = handle_message(
+        &mut state,
+        &json!({"id":1,"method":"agent/session/new","params":{}}),
+    )
+    .await
+    .unwrap();
+    let sid = session_id_of(&out[0]);
+    let first = handle_message(
+        &mut state,
+        &json!({"id":2,"method":"agent/session.prompt","params":{"sessionId":sid,"prompt":[]}}),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(first[0], Out::Deferred { .. }));
+    let cancel = handle_message(
+        &mut state,
+        &json!({"id":3,"method":"agent/cancel","params":{"sessionId":sid}}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&cancel[0], Out::Response { result: Some(value), .. } if value["cancelled"] == false)
+    );
+    assert!(
+        matches!(&cancel[0], Out::Response { result: Some(value), .. } if value["cancellationRequested"] == true)
+    );
+    let second = handle_message(
+        &mut state,
+        &json!({"id":4,"method":"agent/session.prompt","params":{"sessionId":sid,"prompt":[]}}),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&second[0], Out::Response { error: Some(_), .. }));
+}
+
+#[tokio::test]
+async fn cancellation_is_session_scoped_and_cleared_after_turn() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut state = AcpState::new();
+    state.turn = Some(Arc::new({
+        let release = release.clone();
+        let started = started.clone();
+        move |_, _, history| {
+            let release = release.clone();
+            let started = started.clone();
+            Box::pin(async move {
+                let wait = release.notified();
+                tokio::pin!(wait);
+                wait.as_mut().enable();
+                started.fetch_add(1, std::sync::atomic::Ordering::Release);
+                wait.await;
+                Ok((String::new(), history))
+            })
+        }
+    }));
+    let a = session_id_of(
+        &handle_message(&mut state, &json!({"id":1,"method":"agent/session/new"}))
+            .await
+            .unwrap()[0],
+    );
+    let b = session_id_of(
+        &handle_message(&mut state, &json!({"id":2,"method":"agent/session/new"}))
+            .await
+            .unwrap()[0],
+    );
+    let a_out = handle_message(
+        &mut state,
+        &json!({"id":3,"method":"agent/session.prompt","params":{"sessionId":a,"prompt":[]}}),
+    )
+    .await
+    .unwrap();
+    let b_out = handle_message(
+        &mut state,
+        &json!({"id":4,"method":"agent/session.prompt","params":{"sessionId":b,"prompt":[]}}),
+    )
+    .await
+    .unwrap();
+    let (_, _, a_done) = deferred(a_out.into_iter().next().unwrap());
+    let (_, _, b_done) = deferred(b_out.into_iter().next().unwrap());
+    let result = handle_message(
+        &mut state,
+        &json!({"id":5,"method":"agent/cancel","params":{"sessionId":a}}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result[0], Out::Response { result: Some(v), .. } if v["cancellationRequested"] == true)
+    );
+    {
+        let flags = state.cancellations.lock().unwrap();
+        assert!(flags[&a].load(std::sync::atomic::Ordering::Acquire));
+        assert!(!flags[&b].load(std::sync::atomic::Ordering::Acquire));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while started.load(std::sync::atomic::Ordering::Acquire) != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    release.notify_waiters();
+    a_done.await.unwrap().unwrap();
+    b_done.await.unwrap().unwrap();
+    assert!(state.cancellations.lock().unwrap().is_empty());
+    let inactive = handle_message(
+        &mut state,
+        &json!({"id":6,"method":"agent/cancel","params":{"sessionId":a}}),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&inactive[0], Out::Response { error: Some(_), .. }));
+}
+
+#[test]
+fn partial_transcript_is_saved_even_if_compaction_made_it_shorter() {
+    let store: super::TranscriptStore =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let old = (0..10)
+        .map(|i| crate::llm::ChatMessage::user(format!("old {i}")))
+        .collect();
+    store.lock().unwrap().insert("s".into(), old);
+    let compacted = vec![
+        crate::llm::ChatMessage::system("compacted"),
+        crate::llm::ChatMessage::user("side effects retained"),
+    ];
+    super::save_partial_transcript(
+        &store,
+        "s",
+        crate::agent::RunFailure {
+            messages: compacted,
+            steps: 2,
+            observed_tokens: None,
+            usage_complete: false,
+        },
+    );
+    let saved = store.lock().unwrap();
+    assert_eq!(saved["s"].len(), 2);
+    assert_eq!(saved["s"][1].content, "side effects retained");
 }

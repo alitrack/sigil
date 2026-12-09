@@ -21,6 +21,331 @@ fn fresh_dir(tag: &str) -> std::path::PathBuf {
 /// Hot-queue alias (matches ToolRegistry's).
 type HotQueue = std::sync::Arc<std::sync::Mutex<Vec<crate::tools::HotOp>>>;
 
+#[tokio::test]
+async fn failed_archival_never_replaces_or_deletes_live_assets() {
+    for kind in ["prompt", "skill", "edit_hook", "delete_hook"] {
+        let dir = fresh_dir(&format!("archive-denied-{kind}"));
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        let target = match kind {
+            "prompt" => dir.join("system_prompt.md"),
+            "skill" => dir.join("skills/item.md"),
+            _ => dir.join("on_tool_result.lua"),
+        };
+        std::fs::write(&target, "previous live content").unwrap();
+        std::fs::write(dir.join("versions"), "blocks version store").unwrap();
+        let harness = if kind.ends_with("hook") {
+            let p = dir.join("harness");
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        } else {
+            dir.clone()
+        };
+        let tool = ImproveHarnessTool {
+            harness_dir: harness,
+            local_dir: None,
+            prompt_state: None,
+            hooks_dir: Some(dir.clone()),
+            effects: None,
+        };
+        let args = match kind {
+            "prompt" => {
+                json!({"action":"edit_prompt", "content":"x".repeat(120), "reason":"test archival failure"})
+            }
+            "skill" => {
+                json!({"action":"add_skill", "name":"item", "content":format!("> description\n\n{}", "x".repeat(80)), "reason":"test archival failure"})
+            }
+            "edit_hook" => {
+                json!({"action":"edit_hook", "name":"on_tool_result", "content":"return function(ctx) return ctx end", "reason":"test archival failure"})
+            }
+            _ => {
+                json!({"action":"delete_hook", "name":"on_tool_result", "reason":"test archival failure"})
+            }
+        };
+        let result = tool.run(&args).await;
+        assert!(
+            result.is_err(),
+            "{kind} must refuse when backup is unavailable"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            "previous live content",
+            "{kind}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn capability_edits_refuse_symlinks_outside_configured_root() {
+    use std::os::unix::fs::symlink;
+    for kind in ["prompt", "skill", "skill_parent", "hook"] {
+        let dir = fresh_dir(&format!("capability-symlink-{kind}"));
+        let root = dir.join("inside");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let destination = outside.join(if kind == "skill_parent" {
+            "item.md"
+        } else {
+            "target"
+        });
+        std::fs::write(&destination, "unchanged").unwrap();
+        match kind {
+            "prompt" => symlink(&destination, root.join("system_prompt.md")).unwrap(),
+            "skill" => {
+                std::fs::create_dir_all(root.join("skills")).unwrap();
+                symlink(&destination, root.join("skills/item.md")).unwrap();
+            }
+            "skill_parent" => symlink(&outside, root.join("skills")).unwrap(),
+            _ => symlink(&destination, root.join("on_tool_result.lua")).unwrap(),
+        }
+        let harness = if kind == "hook" {
+            let p = dir.join("harness");
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        } else {
+            root.clone()
+        };
+        let tool = ImproveHarnessTool {
+            harness_dir: harness,
+            local_dir: None,
+            prompt_state: None,
+            hooks_dir: Some(root),
+            effects: None,
+        };
+        let args = match kind {
+            "prompt" => {
+                json!({"action":"edit_prompt", "content":"x".repeat(120), "reason":"test symlink path"})
+            }
+            "skill" | "skill_parent" => {
+                json!({"action":"add_skill", "name":"item", "content":format!("> description\n\n{}", "x".repeat(80)), "reason":"test symlink path"})
+            }
+            _ => {
+                json!({"action":"edit_hook", "name":"on_tool_result", "content":"return function(ctx) return ctx end", "reason":"test symlink path"})
+            }
+        };
+        assert!(tool.run(&args).await.is_err(), "{kind} escaped its root");
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), "unchanged");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_rollback_refuses_a_replaced_symlink_and_keeps_effect_pending() {
+    use std::os::unix::fs::symlink;
+    let dir = fresh_dir("rollback-symlink");
+    let root = dir.join("harness");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("system_prompt.md");
+    std::fs::write(&path, "original").unwrap();
+    let tracker = std::sync::Arc::new(crate::revertible::EffectTracker::new());
+    let tool = ImproveHarnessTool {
+        harness_dir: root,
+        local_dir: None,
+        prompt_state: None,
+        hooks_dir: None,
+        effects: Some(tracker.clone()),
+    };
+    tool.run(&json!({"action":"edit_prompt", "content":"x".repeat(120), "reason":"test rollback safety"})).await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let outside = dir.join("outside");
+    std::fs::write(&outside, "outside unchanged").unwrap();
+    symlink(&outside, &path).unwrap();
+    let revert = RevertEffectsTool {
+        tracker: tracker.clone(),
+    };
+    assert!(revert.run(&json!({"action":"last"})).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "outside unchanged"
+    );
+    assert_eq!(tracker.pending(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cross_session_rollback_refuses_to_overwrite_newer_edit() {
+    let dir = fresh_dir("rollback-other-session");
+    let path = dir.join("system_prompt.md");
+    std::fs::write(&path, "original").unwrap();
+    let a = std::sync::Arc::new(crate::revertible::EffectTracker::new());
+    let b = std::sync::Arc::new(crate::revertible::EffectTracker::new());
+    let tool = |effects| ImproveHarnessTool {
+        harness_dir: dir.clone(),
+        local_dir: None,
+        prompt_state: None,
+        hooks_dir: None,
+        effects: Some(effects),
+    };
+    let a_content = "A".repeat(120);
+    let b_content = "B".repeat(120);
+    tool(a.clone())
+        .run(&json!({"action":"edit_prompt", "content":a_content, "reason":"session A edit"}))
+        .await
+        .unwrap();
+    tool(b.clone())
+        .run(&json!({"action":"edit_prompt", "content":b_content, "reason":"session B edit"}))
+        .await
+        .unwrap();
+    assert!(
+        a.rollback_one().is_err(),
+        "A must not overwrite B's newer edit"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), b_content);
+    assert_eq!(a.pending(), 1);
+    b.rollback_one().unwrap();
+    a.rollback_one().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn rollback_waits_for_forward_write_lock_without_blocking_effect_recording() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = fresh_dir("rollback-forward-lock-order");
+    let path = dir.join("system_prompt.md");
+    std::fs::write(&path, "original").unwrap();
+    let tracker = std::sync::Arc::new(crate::revertible::EffectTracker::new());
+    let tool = ImproveHarnessTool {
+        harness_dir: dir.clone(),
+        local_dir: None,
+        prompt_state: None,
+        hooks_dir: None,
+        effects: Some(tracker.clone()),
+    };
+    tool.run(
+        &json!({"action":"edit_prompt", "content":"A".repeat(120), "reason":"test lock order"}),
+    )
+    .await
+    .unwrap();
+    let (written_tx, written_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let root = dir.clone();
+    let dest = path.clone();
+    let forward_tracker = tracker.clone();
+    let writer = std::thread::spawn(move || {
+        crate::harness::lock::with_dir_lock(&root, || {
+            std::fs::write(&dest, "B".repeat(120))?;
+            written_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            forward_tracker.record(crate::revertible::EvolveEffect::new(
+                "B".into(),
+                Box::new(|| Ok(())),
+            ));
+            Ok(())
+        })
+        .unwrap();
+    });
+    written_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (result_tx, result_rx) = mpsc::channel();
+    let (snapshot_tx, snapshot_rx) = mpsc::channel();
+    let rollback_tracker = tracker.clone();
+    let rollback = std::thread::spawn(move || {
+        result_tx
+            .send(rollback_tracker.rollback_one_with_hook(|| {
+                snapshot_tx.send(()).unwrap();
+            }))
+            .unwrap();
+    });
+    snapshot_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let early = result_rx.recv_timeout(Duration::from_millis(150));
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    let result = match early {
+        Ok(r) => r,
+        Err(_) => result_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+    };
+    rollback.join().unwrap();
+    assert!(result.is_err(), "rollback must see B's conflicting value");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "B".repeat(120));
+    assert_eq!(
+        tracker.pending(),
+        2,
+        "conflicting inverse and new effect must both remain"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn same_harness_and_hooks_lock_worker() {
+    let Some(dir) = std::env::var_os("SIGIL_TEST_SAME_HARNESS_HOOKS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let tool = ImproveHarnessTool {
+        harness_dir: dir.clone(),
+        local_dir: None,
+        prompt_state: None,
+        hooks_dir: Some(dir),
+        effects: None,
+    };
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tool.run(&json!({"action":"edit_hook", "name":"on_tool_result", "content":"return function(ctx) return ctx end", "reason":"test shared lock"})).await.unwrap();
+    });
+}
+
+#[test]
+fn same_harness_and_hooks_directory_does_not_deadlock() {
+    let dir = fresh_dir("same-harness-hooks");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tools::evolve_tests::same_harness_and_hooks_lock_worker",
+        ])
+        .env("SIGIL_TEST_SAME_HARNESS_HOOKS", &dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "hook edit deadlocked or failed"
+    );
+}
+
+#[tokio::test]
+async fn frozen_run_cannot_revert_pending_harness_effect() {
+    let dir = fresh_dir("frozen-revert");
+    let path = dir.join("system_prompt.md");
+    std::fs::write(&path, "current").unwrap();
+    let tracker = std::sync::Arc::new(crate::revertible::EffectTracker::new());
+    let revert_path = path.clone();
+    tracker.record(crate::revertible::EvolveEffect::new(
+        "prompt".into(),
+        Box::new(move || {
+            std::fs::write(&revert_path, "previous")?;
+            Ok(())
+        }),
+    ));
+    let tool = RevertEffectsTool { tracker };
+    crate::safety::set_test_frozen(Some(true));
+    let result = tool.run(&json!({"action": "last"})).await;
+    crate::safety::set_test_frozen(None);
+    assert!(result.is_err(), "frozen rollback must be refused");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "current");
+    assert_eq!(
+        tool.tracker.pending(),
+        1,
+        "refusal must preserve the inverse"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn make_tool(dir: std::path::PathBuf) -> (CreateLuaToolTool, HotQueue) {
     let queue = HotQueue::default();
     let q = queue.clone();
@@ -44,6 +369,18 @@ fn make_tool(dir: std::path::PathBuf) -> (CreateLuaToolTool, HotQueue) {
     )
 }
 
+fn trusted_promote(tool: &CreateLuaToolTool, name: &str) {
+    let harness = tool.harness_dir.as_ref().unwrap();
+    let candidate = crate::evolution::newest_candidate(harness, name).unwrap();
+    crate::evolution::promote(harness, &tool.tools_dir, &candidate, &*tool.register).unwrap();
+}
+
+fn verified_fixture(code: &str, expected: &str) -> String {
+    format!(
+        "-- test: {{\"args\":{{}},\"expect\":\"{expected}\"}}\n-- test: {{\"args\":{{\"case\":1}},\"expect\":\"{expected}\"}}\n{code}"
+    )
+}
+
 #[tokio::test]
 async fn creates_lua_tool_and_hot_registers() {
     let dir = fresh_dir("create");
@@ -52,13 +389,13 @@ async fn creates_lua_tool_and_hot_registers() {
     let out = tool
         .run(&json!({
             "name": "hello_tool",
-            "force_unverified": true,
-            "code": "return function(args) return 'hello ' .. (args.who or 'world') end"
+            "code": verified_fixture("return function(args) return 'hello ' .. (args.who or 'world') end", "hello")
         }))
         .await
         .unwrap();
 
-    // File written to tools dir.
+    assert!(!dir.join("hello_tool.lua").exists());
+    trusted_promote(&tool, "hello_tool");
     assert!(dir.join("hello_tool.lua").exists());
     // Hot-register queued.
     let queued = queue.try_lock().unwrap().clone();
@@ -79,12 +416,12 @@ async fn sanitizes_unsafe_tool_names() {
     let out = tool
         .run(&json!({
             "name": "../../evil!name",
-            "force_unverified": true,
-            "code": "return function() return 1 end"
+            "code": verified_fixture("return function() return 1 end", "1")
         }))
         .await
         .unwrap();
     assert!(out.text.contains("evilname"));
+    trusted_promote(&tool, "evilname");
     assert!(dir.join("evilname.lua").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -102,11 +439,11 @@ async fn lists_scripted_tools() {
     // Create one, then list shows it.
     tool.run(&json!({
         "name": "alpha",
-        "force_unverified": true,
-        "code": "return function() return 'a' end"
+        "code": verified_fixture("return function() return 'a' end", "a")
     }))
     .await
     .unwrap();
+    trusted_promote(&tool, "alpha");
     let out = tool.run(&json!({ "action": "list" })).await.unwrap();
     assert!(out.text.contains("alpha"));
 
@@ -121,11 +458,11 @@ async fn updates_existing_tool() {
     // Create.
     tool.run(&json!({
         "name": "greeter",
-        "force_unverified": true,
-        "code": "return function() return 'v1' end"
+        "code": verified_fixture("return function() return 'v1' end", "v1")
     }))
     .await
     .unwrap();
+    trusted_promote(&tool, "greeter");
     assert!(dir.join("greeter.lua").exists());
 
     // Update: overwrite + hot-register again (queue gets a second op).
@@ -133,12 +470,12 @@ async fn updates_existing_tool() {
         .run(&json!({
             "action": "update",
             "name": "greeter",
-            "force_unverified": true,
-            "code": "return function() return 'v2' end"
+            "code": verified_fixture("return function() return 'v2' end", "v2")
         }))
         .await
         .unwrap();
-    assert!(out.text.contains("updated"));
+    assert!(out.text.contains("staged"));
+    trusted_promote(&tool, "greeter");
     let disk = std::fs::read_to_string(dir.join("greeter.lua")).unwrap();
     assert!(disk.contains("v2"));
 
@@ -150,37 +487,43 @@ async fn updates_existing_tool() {
 }
 
 #[tokio::test]
-async fn deletes_existing_tool() {
+async fn model_delete_is_refused_and_keeps_live_assets() {
     let dir = fresh_dir("delete");
     let (tool, queue) = make_tool(dir.clone());
 
-    // Create.
+    // Create a live scripted tool through the trusted test path.
     tool.run(&json!({
         "name": "doomed",
-        "force_unverified": true,
-        "code": "return function() return 1 end"
+        "code": verified_fixture("return function() return 1 end", "1")
     }))
     .await
     .unwrap();
+    trusted_promote(&tool, "doomed");
     assert!(dir.join("doomed.lua").exists());
 
-    // Delete: file removed + unregister queued.
-    let out = tool
+    // Model-directed delete is refused (no trusted restoration exists yet)
+    // and leaves the live asset untouched.
+    let err = tool
         .run(&json!({ "action": "delete", "name": "doomed" }))
         .await
-        .unwrap();
-    assert!(out.text.contains("deleted"));
-    assert!(!dir.join("doomed.lua").exists());
-    let queued = queue.try_lock().unwrap().clone();
-    assert!(!queued[1].register);
-    assert_eq!(queued[1].name, "doomed");
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unavailable"), "unexpected error: {err}");
+    assert!(dir.join("doomed.lua").exists());
 
-    // Deleting a non-existent tool is a friendly no-op.
-    let out2 = tool
+    // Same refusal for a name that does not exist: the action itself is
+    // closed to the model, not conditional on the asset's presence.
+    let err2 = tool
         .run(&json!({ "action": "delete", "name": "ghost" }))
         .await
-        .unwrap();
-    assert!(out2.text.contains("does not exist"));
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("unavailable"), "unexpected error: {err2}");
+
+    // Only trusted_promote's register op is queued; deletes add nothing.
+    let queued = queue.try_lock().unwrap();
+    assert_eq!(queued.len(), 1, "delete must not enqueue any hot op");
+    assert!(queued[0].register);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -58,6 +58,136 @@ impl crate::tools::Tool for FastTool {
 struct TwoCallProvider {
     calls: AtomicUsize,
 }
+
+#[tokio::test]
+async fn failed_result_hook_preserves_all_executed_tool_results() {
+    let dir = std::env::temp_dir().join(format!(
+        "sigil-result-failure-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("on_tool_result.lua"),
+        "return function(ctx) error('result hook failed') end",
+    )
+    .unwrap();
+    let lua = Arc::new(std::sync::Mutex::new(
+        crate::lua::LuaRuntime::new().unwrap(),
+    ));
+    let mut config = test_config();
+    config.hooks = Some(Arc::new(crate::hooks::HookRunner::new(lua, dir.clone())));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let saved = events.clone();
+    config.session_sink = Some(Arc::new(move |event| saved.lock().unwrap().push(event)));
+    let mut tools = ToolRegistry::new();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    tools.register(Arc::new(SlowTool(starts.clone())));
+    tools.register(Arc::new(FastTool(starts)));
+    let mut partial = None;
+    let result = run_messages(
+        &TwoCallProvider {
+            calls: AtomicUsize::new(0),
+        },
+        &mut tools,
+        &config,
+        &[ChatMessage::user("run both")],
+        None,
+        None,
+        &mut partial,
+    )
+    .await;
+    assert!(format!("{:#}", result.unwrap_err()).contains("result hook failed"));
+    let partial = partial.unwrap();
+    assert!(crate::agent::invariant::check_tool_pairing(&partial.messages).is_ok());
+    let results: Vec<_> = partial
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(results, ["SLOW", "FAST"]);
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, crate::session::Event::ToolResult { .. }))
+            .count(),
+        2
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_during_wrap_up_preserves_executed_tool_results() {
+    #[derive(Debug)]
+    struct WrapCancel {
+        inner: TwoCallProvider,
+        flag: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl LlmProvider for WrapCancel {
+        fn name(&self) -> &str {
+            "wrap-cancel"
+        }
+        async fn chat_stream(&self, request: ChatRequest) -> anyhow::Result<ChatStream> {
+            if request.tools.is_empty() {
+                self.flag.store(true, Ordering::Release);
+                return Ok(Box::new(futures_util::stream::iter(vec![Ok(
+                    crate::llm::provider::ChatChunk {
+                        delta: "summary".into(),
+                        done: true,
+                        ..Default::default()
+                    },
+                )])));
+            }
+            self.inner.chat_stream(request).await
+        }
+        async fn chat_complete(&self, request: ChatRequest) -> anyhow::Result<ChatComplete> {
+            self.inner.chat_complete(request).await
+        }
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let provider = WrapCancel {
+        inner: TwoCallProvider {
+            calls: AtomicUsize::new(0),
+        },
+        flag: flag.clone(),
+    };
+    let mut tools = ToolRegistry::new();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    tools.register(Arc::new(SlowTool(starts.clone())));
+    tools.register(Arc::new(FastTool(starts)));
+    let mut config = test_config();
+    config.max_steps = 1;
+    let mut partial = None;
+    let result = with_turn_cancellation(
+        flag,
+        run_messages(
+            &provider,
+            &mut tools,
+            &config,
+            &[ChatMessage::user("task")],
+            None,
+            None,
+            &mut partial,
+        ),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "wrap-up cancellation must not report success"
+    );
+    let partial = partial.unwrap();
+    assert!(crate::agent::invariant::check_tool_pairing(&partial.messages).is_ok());
+    assert!(
+        partial
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Tool && m.content == "FAST")
+    );
+}
 #[async_trait]
 impl LlmProvider for TwoCallProvider {
     fn name(&self) -> &str {

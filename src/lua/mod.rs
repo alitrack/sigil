@@ -675,6 +675,55 @@ return tostring(tonumber(libc.strlen('hello')))
         assert_eq!(out, "\"5\"");
     }
 
+    /// Characterizes the documented trust boundary: the Lua host helper
+    /// refuses protected paths, but native libc calls do not pass through it.
+    #[test]
+    #[cfg(all(feature = "lua-ffi", unix))]
+    fn ffi_can_write_a_path_denied_to_the_lua_host_helper() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "sigil-ffi-boundary-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let marker = dir.join("marker");
+        let path = serde_json::to_string(&marker.to_string_lossy()).unwrap();
+        let runtime = LuaRuntime::new().unwrap();
+        let (host_result, ffi_result) = crate::safety::with_sync_protected_paths(
+            vec![dir.clone()],
+            || {
+                let host_result = runtime.run(&format!("return host.write_file({path}, 'host')"));
+                let ffi_result = runtime.run(&format!(r#"
+                local ffi = require('ffi')
+                ffi.cdef[[void *fopen(const char *path, const char *mode); int fputs(const char *s, void *stream); int fclose(void *stream);]]
+                local file = ffi.C.fopen({path}, 'w')
+                assert(file ~= nil)
+                ffi.C.fputs('native', file)
+                ffi.C.fclose(file)
+                return true
+            "#));
+                (host_result, ffi_result)
+            },
+        );
+        assert!(host_result.is_err(), "protected host write must be refused");
+        assert!(
+            ffi_result.is_ok(),
+            "native execution must be observed: {ffi_result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "native");
+    }
+
     #[test]
     #[cfg(feature = "lua-ffi")]
     #[cfg(windows)]

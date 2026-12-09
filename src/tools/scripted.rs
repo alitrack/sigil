@@ -199,12 +199,15 @@ impl Tool for LuaTool {
         let args = args.clone();
         let name = self.name.clone();
         let context = crate::agent::provider::execution_context();
+        let protected = crate::safety::protected_paths();
         // Run the Lua script on a blocking thread — Lua execution is
         // synchronous and cannot yield back to async.
         let text = tokio::task::spawn_blocking(move || {
-            crate::agent::provider::with_sync_execution_context(context, || {
-                let lua = lua.blocking_lock();
-                lua.run_file(path.to_str().unwrap_or(&name), &args.to_string())
+            crate::safety::with_sync_protected_paths(protected, || {
+                crate::agent::provider::with_sync_execution_context(context, || {
+                    let lua = lua.blocking_lock();
+                    lua.run_file(path.to_str().unwrap_or(&name), &args.to_string())
+                })
             })
         })
         .await

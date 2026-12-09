@@ -60,6 +60,81 @@ mod mcp_tests {
     }
 
     #[tokio::test]
+    async fn cancelling_unanswered_request_removes_pending_entry() {
+        let Some(py) = python_cmd() else { return };
+        let script = r#"import json,sys
+for line in sys.stdin:
+ m=json.loads(line); method=m.get('method'); id=m.get('id')
+ if method=='initialize': print(json.dumps({'jsonrpc':'2.0','id':id,'result':{'protocolVersion':'2024-11-05','capabilities':{}}}),flush=True)
+ elif method=='tools/list': print(json.dumps({'jsonrpc':'2.0','id':id,'result':{'tools':[]}}),flush=True)
+"#;
+        let (client, _) = McpClient::connect("silent", &py, &["-c".into(), script.into()])
+            .await
+            .unwrap();
+        let client = std::sync::Arc::new(client);
+        let worker = {
+            let client = client.clone();
+            tokio::spawn(async move { client.request("never", serde_json::json!({})).await })
+        };
+        let pending = match &client.transport {
+            crate::mcp::McpTransport::Stdio { pending, .. } => pending,
+            _ => unreachable!(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while pending.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+        let _ = worker.await;
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "cancelled request leaked its pending entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_client_stops_stdio_server() {
+        let Some(py) = python_cmd() else { return };
+        let path = std::env::temp_dir().join(format!(
+            "sigil-mcp-drop-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let script = r#"import json,sys,threading,time
+def later():
+ time.sleep(.6)
+ open(sys.argv[1], 'w').write('still running')
+threading.Thread(target=later, daemon=True).start()
+for line in sys.stdin:
+ m=json.loads(line); method=m.get('method'); id=m.get('id')
+ if method=='initialize': print(json.dumps({'jsonrpc':'2.0','id':id,'result':{'protocolVersion':'2024-11-05','capabilities':{}}}),flush=True)
+ elif method=='tools/list': print(json.dumps({'jsonrpc':'2.0','id':id,'result':{'tools':[]}}),flush=True)
+# A server ignoring EOF illustrates why closing stdin alone is insufficient.
+time.sleep(2)
+"#;
+        let (client, _) = McpClient::connect(
+            "drop",
+            &py,
+            &[
+                "-c".into(),
+                script.into(),
+                path.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap();
+        drop(client);
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let survived = path.exists();
+        let _ = std::fs::remove_file(path);
+        assert!(!survived, "server survived client drop");
+    }
+
+    #[tokio::test]
     async fn connects_and_discovers_echo_tool() {
         let Some(py) = python_cmd() else {
             eprintln!("skipping: no working python interpreter (set SIGIL_PYTHON)");

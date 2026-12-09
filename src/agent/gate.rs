@@ -190,7 +190,7 @@ impl<'a> ToolGate<'a> {
 
     /// Serial phase: log the observed outcome, then let `on_tool_result`
     /// rewrite what the model sees. Returns the final model-visible text.
-    pub async fn observe(&self, call: &ToolCall, executed: bool, result: String) -> Result<String> {
+    pub fn observe_unmodified(&self, call: &ToolCall, executed: bool, result: String) -> String {
         if let Some(sink) = self.config.and_then(|c| c.session_sink.as_ref()) {
             let ok = executed && !result.starts_with("error:");
             // Cordis P3: annotate whether this call registered a
@@ -207,6 +207,11 @@ impl<'a> ToolGate<'a> {
                 revertible,
             });
         }
+        result
+    }
+
+    pub async fn observe(&self, call: &ToolCall, executed: bool, result: String) -> Result<String> {
+        let result = self.observe_unmodified(call, executed, result);
         let msg = match self.config.and_then(|c| c.hooks.as_ref()) {
             Some(hooks) => hooks
                 .run(

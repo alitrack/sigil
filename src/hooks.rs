@@ -82,6 +82,7 @@ pub enum DispatchOutput {
 pub struct HookRunner {
     lua: Arc<Mutex<LuaRuntime>>,
     hooks_dir: PathBuf,
+    protected_paths: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for HookRunner {
@@ -94,7 +95,16 @@ impl std::fmt::Debug for HookRunner {
 
 impl HookRunner {
     pub fn new(lua: Arc<Mutex<LuaRuntime>>, hooks_dir: PathBuf) -> Self {
-        Self { lua, hooks_dir }
+        Self {
+            lua,
+            hooks_dir,
+            protected_paths: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_protected_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.protected_paths = paths;
+        self
     }
 
     /// The directory hook files are loaded from.
@@ -130,9 +140,16 @@ impl HookRunner {
 
     /// Run one listener file with a JSON ctx, returning the typed result.
     /// Blocking — call on a worker thread (or from a sync path).
-    fn run_listener(lua: &Arc<Mutex<LuaRuntime>>, path: &Path, ctx_json: &str) -> Result<Value> {
-        let lua = lua.lock().expect("lua lock poisoned");
-        lua.run_file_value(path.to_str().unwrap_or("hook"), ctx_json)
+    fn run_listener(
+        lua: &Arc<Mutex<LuaRuntime>>,
+        path: &Path,
+        ctx_json: &str,
+        protected: Vec<PathBuf>,
+    ) -> Result<Value> {
+        crate::safety::with_sync_protected_paths(protected, || {
+            let lua = lua.lock().expect("lua lock poisoned");
+            lua.run_file_value(path.to_str().unwrap_or("hook"), ctx_json)
+        })
     }
 
     /// The empty (no-op) outcome for a slot that has no listener files.
@@ -167,10 +184,11 @@ impl HookRunner {
                     let lua = lua.clone();
                     let p = p.clone();
                     let context = context.clone();
+                    let protected = self.protected_paths.clone();
                     let j = base_json.clone();
                     tokio::task::spawn_blocking(move || {
                         crate::agent::provider::with_sync_execution_context(context, || {
-                            Self::run_listener(&lua, &p, &j)
+                            Self::run_listener(&lua, &p, &j, protected)
                         })
                     })
                 });
@@ -191,10 +209,11 @@ impl HookRunner {
                     let lua = lua.clone();
                     let p = p.clone();
                     let context = context.clone();
+                    let protected = self.protected_paths.clone();
                     let j = base_json.clone();
                     tokio::task::spawn_blocking(move || {
                         crate::agent::provider::with_sync_execution_context(context, || {
-                            Self::run_listener(&lua, &p, &j)
+                            Self::run_listener(&lua, &p, &j, protected)
                         })
                     })
                 });
@@ -217,9 +236,10 @@ impl HookRunner {
                     let lua = lua.clone();
                     let p = p.clone();
                     let context = context.clone();
+                    let protected = self.protected_paths.clone();
                     let v = tokio::task::spawn_blocking(move || {
                         crate::agent::provider::with_sync_execution_context(context, || {
-                            Self::run_listener(&lua, &p, &j)
+                            Self::run_listener(&lua, &p, &j, protected)
                         })
                     })
                     .await
@@ -250,9 +270,10 @@ impl HookRunner {
                     let lua = lua.clone();
                     let p = p.clone();
                     let context = context.clone();
+                    let protected = self.protected_paths.clone();
                     let v = tokio::task::spawn_blocking(move || {
                         crate::agent::provider::with_sync_execution_context(context, || {
-                            Self::run_listener(&lua, &p, &j)
+                            Self::run_listener(&lua, &p, &j, protected)
                         })
                     })
                     .await
@@ -281,7 +302,8 @@ impl HookRunner {
             HookMode::Emit => {
                 let mut out = Vec::new();
                 for p in &files {
-                    let v = Self::run_listener(&self.lua, p, &base_json)?;
+                    let v =
+                        Self::run_listener(&self.lua, p, &base_json, self.protected_paths.clone())?;
                     if !v.is_null() {
                         out.push(v);
                     }
@@ -291,7 +313,9 @@ impl HookRunner {
             HookMode::Parallel => {
                 let out: Vec<Value> = files
                     .iter()
-                    .map(|p| Self::run_listener(&self.lua, p, &base_json))
+                    .map(|p| {
+                        Self::run_listener(&self.lua, p, &base_json, self.protected_paths.clone())
+                    })
                     .collect::<Result<_>>()?;
                 Ok(DispatchOutput::All(out))
             }
@@ -303,7 +327,7 @@ impl HookRunner {
                         obj.insert("value".into(), running.clone());
                     }
                     let j = step.to_string();
-                    let v = Self::run_listener(&self.lua, p, &j)?;
+                    let v = Self::run_listener(&self.lua, p, &j, self.protected_paths.clone())?;
                     if v.is_null() {
                         continue;
                     }
@@ -323,7 +347,8 @@ impl HookRunner {
             }
             HookMode::Serial => {
                 for p in &files {
-                    let v = Self::run_listener(&self.lua, p, &base_json)?;
+                    let v =
+                        Self::run_listener(&self.lua, p, &base_json, self.protected_paths.clone())?;
                     if !v.is_null() {
                         return Ok(DispatchOutput::First(Some(v)));
                     }
@@ -375,6 +400,61 @@ impl HookRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_hooks_cannot_write_configured_assets() {
+        const CHILD: &str = "SIGIL_TEST_FROZEN_HOOK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hooks::tests::frozen_hooks_cannot_write_configured_assets",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SIGIL_FREEZE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sigil-frozen-hook-{}", std::process::id()));
+        let hooks = dir.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let asset = dir.join("memory.md");
+        std::fs::write(&asset, "original").unwrap();
+        std::fs::write(
+            hooks.join("on_pre_tool.lua"),
+            "return function(ctx) host.write_file(ctx.path, 'changed'); return nil end",
+        )
+        .unwrap();
+        let runner =
+            HookRunner::new(lua_runtime(), hooks).with_protected_paths(vec![asset.clone()]);
+        let ctx = serde_json::json!({"path": asset});
+        assert!(
+            runner
+                .dispatch_sync("on_pre_tool", HookMode::Serial, ctx.clone())
+                .is_err()
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for mode in [
+            HookMode::Emit,
+            HookMode::Parallel,
+            HookMode::Waterfall,
+            HookMode::Serial,
+        ] {
+            assert!(
+                rt.block_on(runner.dispatch("on_pre_tool", mode, ctx.clone()))
+                    .is_err()
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&asset).unwrap(), "original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn lua_runtime() -> Arc<Mutex<LuaRuntime>> {
         Arc::new(Mutex::new(LuaRuntime::new().unwrap()))

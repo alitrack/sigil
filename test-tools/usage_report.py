@@ -19,12 +19,15 @@ def counter(usage, name):
 
 def empty_totals():
     return dict(requests=0, usage_reported_requests=0, cache_reported_requests=0,
+                incomplete_requests=0,
                 prompt_tokens=0, completion_tokens=0,
                 cache_reported_prompt_tokens=0, prompt_cache_hit_tokens=0)
 
 
-def add_usage(total, usage):
+def add_usage(total, usage, complete=True):
     total['requests'] += 1
+    if not complete:
+        total['incomplete_requests'] += 1
     if usage is None:
         return
     if not isinstance(usage, dict):
@@ -48,8 +51,13 @@ def add_usage(total, usage):
 def finish(total):
     requests = total['requests']
     coverage = total['cache_reported_prompt_tokens']
+    # Invocation events cannot expose provider-internal fallback attempts or
+    # prove that an abruptly terminated process flushed its final event.
+    reported_complete = bool(requests and total['usage_reported_requests'] == requests
+                             and total['incomplete_requests'] == 0)
     return dict(total,
-                usage_complete=bool(requests and total['usage_reported_requests'] == requests),
+                reported_invocations_complete=reported_complete,
+                usage_complete=False,
                 cache_coverage_rate=(total['cache_reported_requests'] / requests if requests else None),
                 cache_hit_rate=(total['prompt_cache_hit_tokens'] / coverage if coverage else None))
 
@@ -67,8 +75,9 @@ def summarize(events):
         kind = event.get('request_kind')
         if not isinstance(model, str) or not isinstance(kind, str) or 'usage' not in event:
             raise ValueError('request_usage requires model, request_kind, and usage')
-        add_usage(total, event['usage'])
-        add_usage(groups.setdefault((model, kind), empty_totals()), event['usage'])
+        complete = not (kind.endswith(' failed') or kind.endswith(' retry'))
+        add_usage(total, event['usage'], complete)
+        add_usage(groups.setdefault((model, kind), empty_totals()), event['usage'], complete)
     return {'total': finish(total), 'groups': [
         dict(model=model, request_kind=kind, **finish(values))
         for (model, kind), values in sorted(groups.items())]}

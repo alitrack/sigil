@@ -104,8 +104,49 @@ impl ShellProvider for RecordingShell {
     }
 }
 
-/// 本地进程执行（默认实现，与旧 `tools::bash::run_with_timeout` 逐字节一致）。
+/// 本地进程执行。
 pub struct LocalShellProvider;
+
+// A dropped future must also stop the group, not only the immediate shell.
+// Children that deliberately create a new session can escape this group; an
+// OS sandbox is required when commands are untrusted.
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            // SAFETY: kill is called with a positive process-group ID obtained
+            // from the child just spawned in its own group, and a valid signal.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    }
+}
+
+// Keep draining after the limit so a verbose child cannot block on a full pipe.
+async fn capture_output<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: usize = 1024 * 1024;
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        let keep = count.min(LIMIT.saturating_sub(output.len()));
+        output.extend_from_slice(&buffer[..keep]);
+        truncated |= keep < count;
+    }
+    if truncated {
+        output.extend_from_slice(b"\n[output truncated]\n");
+    }
+    Ok(output)
+}
 
 #[async_trait]
 impl ShellProvider for LocalShellProvider {
@@ -116,7 +157,34 @@ impl ShellProvider for LocalShellProvider {
     ) -> anyhow::Result<Option<std::process::Output>> {
         let mut cmd = cmd;
         cmd.kill_on_drop(true);
-        match tokio::time::timeout(budget, cmd.output()).await {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        let mut group = ProcessGroupGuard(child.id().and_then(|id| i32::try_from(id).ok()));
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let result = tokio::time::timeout(budget, async {
+            // Keep the leader unreaped while pipes remain open so its PID
+            // cannot be recycled before the process-group guard is disarmed.
+            let (stdout, stderr) =
+                tokio::try_join!(capture_output(stdout), capture_output(stderr))?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        })
+        .await;
+        #[cfg(unix)]
+        if matches!(result, Ok(Ok(_))) {
+            group.0 = None;
+        }
+        match result {
             Ok(Ok(out)) => Ok(Some(out)),
             Ok(Err(e)) => Err(anyhow::anyhow!("{e}")),
             Err(_) => Ok(None),
@@ -189,6 +257,23 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_output_is_bounded() {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.arg("-c").arg("head -c 2097152 /dev/zero");
+        let output = LocalShellProvider
+            .run(cmd, std::time::Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(
+            output.stdout.len() <= 1024 * 1024 + 100,
+            "shell output was not bounded"
+        );
+    }
+
     #[tokio::test]
     async fn local_shell_times_out_and_kills() {
         let mut cmd = tokio::process::Command::new("sleep");
@@ -198,6 +283,70 @@ mod tests {
             .await
             .unwrap();
         assert!(out.is_none(), "long command must time out");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_timeout_stops_background_descendants() {
+        let dir = std::env::temp_dir().join(format!(
+            "sigil-shell-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("marker");
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.current_dir(&dir)
+            .arg("-c")
+            .arg("(sleep 0.5; touch marker) & wait");
+        let out = LocalShellProvider
+            .run(cmd, std::time::Duration::from_millis(150))
+            .await
+            .unwrap();
+        assert!(out.is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let survived = marker.exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!survived, "descendant wrote after shell timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_cancellation_stops_background_descendants() {
+        let dir = std::env::temp_dir().join(format!(
+            "sigil-shell-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.current_dir(&dir)
+            .arg("-c")
+            .arg("(sleep 0.6; touch marker) & touch ready; wait");
+        let task = tokio::spawn(async move {
+            LocalShellProvider
+                .run(cmd, std::time::Duration::from_secs(5))
+                .await
+        });
+        for _ in 0..100 {
+            if dir.join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(dir.join("ready").exists(), "shell never started");
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let survived = dir.join("marker").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!survived, "descendant wrote after cancellation");
     }
 
     #[tokio::test]

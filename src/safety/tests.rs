@@ -363,3 +363,60 @@ fn write_relative_escape_above_cwd_root_is_refused() {
     .to_string();
     assert!(err.contains("write refused"), "{err}");
 }
+
+#[test]
+fn frozen_writes_refuse_default_capability_state_but_allow_workspace() {
+    let root = dirs::config_dir().unwrap().join("sigil");
+    let protected = root.join("tools").join("freeze-test.lua");
+    let ordinary = std::env::temp_dir().join("sigil-ordinary-task-output.txt");
+    super::set_test_frozen(Some(true));
+    let denied = super::authorize_write(&protected);
+    let allowed = super::authorize_write(&ordinary);
+    super::set_test_frozen(None);
+    assert!(denied.is_err(), "default capability state must be frozen");
+    assert!(allowed.is_ok(), "ordinary task output must remain writable");
+}
+
+#[tokio::test]
+async fn generic_write_cannot_modify_capability_paths_when_not_frozen() {
+    let root = std::env::temp_dir().join(format!("sigil-capability-write-{}", std::process::id()));
+    let tools = root.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let live = tools.join("tool.lua");
+    std::fs::write(&live, "original").unwrap();
+    let registry =
+        crate::tools::ToolRegistry::with_tools(Some(&tools), None, None, None, None, None);
+    let call = crate::llm::ToolCall {
+        id: "1".into(),
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": live, "content": "unverified"}),
+    };
+    super::set_test_frozen(Some(false));
+    let result = registry.execute_detailed(&call).await.unwrap();
+    let edit = crate::llm::ToolCall {
+        id: "2".into(),
+        name: "edit".into(),
+        arguments: serde_json::json!({"path": live, "old_string": "original", "new_string": "changed"}),
+    };
+    let edited = registry.execute_detailed(&edit).await.unwrap();
+    let output = root.join("task.txt");
+    let task = crate::llm::ToolCall {
+        id: "3".into(),
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": output, "content": "result"}),
+    };
+    let ordinary = registry.execute_detailed(&task).await.unwrap();
+    super::set_test_frozen(None);
+    assert!(
+        result.is_error,
+        "generic writes must not bypass capability promotion"
+    );
+    assert!(
+        edited.is_error,
+        "editing must not bypass capability promotion"
+    );
+    assert!(!ordinary.is_error, "ordinary task output remains writable");
+    assert_eq!(std::fs::read_to_string(live).unwrap(), "original");
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "result");
+    let _ = std::fs::remove_dir_all(root);
+}

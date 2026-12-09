@@ -17,6 +17,25 @@ use std::sync::Mutex;
 
 use crate::tools::ToolOutput;
 
+tokio::task_local! {
+    static PROTECTED_PATHS: Vec<PathBuf>;
+}
+
+pub(crate) fn protected_paths() -> Vec<PathBuf> {
+    PROTECTED_PATHS.try_with(Clone::clone).unwrap_or_default()
+}
+
+pub(crate) async fn with_protected_paths<F: std::future::Future>(
+    paths: Vec<PathBuf>,
+    future: F,
+) -> F::Output {
+    PROTECTED_PATHS.scope(paths, future).await
+}
+
+pub(crate) fn with_sync_protected_paths<T>(paths: Vec<PathBuf>, run: impl FnOnce() -> T) -> T {
+    PROTECTED_PATHS.sync_scope(paths, run)
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -65,8 +84,8 @@ pub fn check(call_name: &str, arguments: &serde_json::Value) -> GateDecision {
 /// True when this run is frozen (`SIGIL_FREEZE=1`): every write to the
 /// evolution surface (memory, scripted tools, harness, hooks) must be refused
 /// so a benchmark's held-out phase measures transfer rather than further
-/// mutation. Single source of truth — every write-capable tool calls this, so
-/// a new write surface cannot silently skip the freeze.
+/// mutation. In-process checks are not an OS sandbox: shell, FFI, external
+/// MCP servers and hooks without protected paths can bypass them.
 ///
 /// In tests the `SIGIL_FREEZE` env var is process-global and two tests
 /// toggling it concurrently would poison each other (the same race this
@@ -190,9 +209,13 @@ pub fn is_credential_env(key: &str) -> bool {
     CREDENTIAL_ENV_HINTS.iter().any(|hint| upper.contains(hint))
 }
 
-/// Roots a model-directed write may land in: the workspace, the OS temp dir
-/// and sigil's own state directory. `SIGIL_WRITE_ROOTS` (split on the platform
-/// path separator) extends the list for hosts that genuinely need it.
+/// Roots a model-directed write may land in: the workspace and the OS temp
+/// dirs. Sigil's own state directories (`config_dir()/sigil`, `~/.sigil`)
+/// are intentionally absent: they are capability state, guarded by
+/// [`authorize_write`]'s protected-path check and only writable through the
+/// dedicated mutation tools. `SIGIL_WRITE_ROOTS` (split on the platform
+/// path separator) extends the list for hosts that genuinely need it —
+/// but protected paths stay refused regardless.
 pub fn write_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
@@ -204,12 +227,6 @@ pub fn write_roots() -> Vec<PathBuf> {
     // /private/tmp. Found by live testing: a write to /tmp was refused.
     #[cfg(unix)]
     roots.push(PathBuf::from("/tmp"));
-    if let Some(config) = dirs::config_dir() {
-        roots.push(config.join("sigil"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".sigil"));
-    }
     if let Some(extra) = std::env::var_os("SIGIL_WRITE_ROOTS") {
         for piece in std::env::split_paths(&extra) {
             if !piece.as_os_str().is_empty() {
@@ -283,14 +300,36 @@ pub fn authorize_write_in(path: &Path, roots: &[PathBuf]) -> anyhow::Result<Path
         .join(", ");
     anyhow::bail!(
         "write refused: {} is outside the writable roots ({allowed}). \
-         Writes are limited to the workspace, the temp dir and sigil's state \
-         dir; set SIGIL_WRITE_ROOTS to extend.",
+         Writes are limited to the workspace and the temp dir; \
+         set SIGIL_WRITE_ROOTS to extend.",
         target.display()
     )
 }
 
 /// Authorize a model-directed write path (workspace / temp / sigil state).
+/// Protect default state directories and configured capability paths supplied
+/// by the active registry or hook runner from generic file writes. Dedicated
+/// mutation tools apply their own policies. OS channels require isolation.
 pub fn authorize_write(path: &Path) -> anyhow::Result<PathBuf> {
+    let target = canonical_or_lexical(&crate::agent::provider::resolve_path(path));
+    let protected: Vec<PathBuf> = dirs::config_dir()
+        .map(|p| p.join("sigil"))
+        .into_iter()
+        .chain(dirs::home_dir().map(|p| p.join(".sigil")))
+        .chain(protected_paths())
+        .collect();
+    for root in &protected {
+        let root = canonical_or_lexical(root);
+        if target == root || target.starts_with(&root) {
+            anyhow::bail!(
+                "write refused: {} is inside protected sigil capability state ({}); \
+                 generic file writes there are disabled — use the dedicated tool \
+                 for that asset",
+                target.display(),
+                root.display()
+            );
+        }
+    }
     authorize_write_in(path, &write_roots())
 }
 

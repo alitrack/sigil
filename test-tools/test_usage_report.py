@@ -11,6 +11,17 @@ SCRIPT = Path(__file__).with_name('usage_report.py')
 
 
 class UsageReportTests(unittest.TestCase):
+    def test_observed_invocations_do_not_claim_complete_billing(self):
+        total = self.report([self.event(self.usage())])['total']
+        self.assertTrue(total['reported_invocations_complete'])
+        self.assertFalse(total['usage_complete'])
+
+    def test_interrupted_request_with_partial_usage_is_not_complete(self):
+        events = [{'e': 'request_usage', 'model': 'm', 'request_kind': 'stream failed',
+                   'usage': {'prompt_tokens': 10, 'completion_tokens': 2}}]
+        result = self.report(events)['total']
+        self.assertEqual(result['prompt_tokens'], 10)
+        self.assertFalse(result['usage_complete'])
     def report(self, events):
         self.assertTrue(SCRIPT.exists(), 'offline usage reporter is missing')
         spec = importlib.util.spec_from_file_location('usage_report', SCRIPT)

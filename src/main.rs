@@ -136,7 +136,6 @@ async fn main() -> Result<()> {
         cli.local_harness_dir.as_deref().map(std::path::Path::new),
         Some(hooks_dir.as_path()),
     );
-    let hooks = std::sync::Arc::new(hooks::HookRunner::new(hooks_lua, hooks_dir));
 
     // Memory tools (remember/recall) — default ~/.sigil/memory.md.
     let memory_path = cli
@@ -145,6 +144,9 @@ async fn main() -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(memory::default_memory_path);
     tools::memory::register(&mut tools, memory_path);
+    let hooks = std::sync::Arc::new(
+        hooks::HookRunner::new(hooks_lua, hooks_dir).with_protected_paths(tools.protected_paths()),
+    );
 
     // MCP servers: connect, discover tools, register as mcp_<server>_<tool>.
     let mut mcp_servers: Vec<(String, std::sync::Arc<mcp::McpClient>)> = Vec::new();

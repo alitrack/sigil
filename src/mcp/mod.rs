@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
 
 #[cfg(test)]
@@ -57,7 +57,9 @@ enum McpTransport {
     Stdio {
         stdin: Mutex<ChildStdin>,
         /// id → response channel (tx dropped on error; reader pushes Err).
-        pending: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Result<Value>>>>>,
+        pending: Arc<std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<Result<Value>>>>>,
+        // Retain the child for the connection's lifetime; kill_on_drop closes it.
+        _child: Child,
     },
     /// Streamable HTTP: one POST per request (JSON-RPC 2.0 over HTTP).
     Http {
@@ -71,6 +73,23 @@ enum McpTransport {
         /// never held across an await.
         session: std::sync::Mutex<Option<String>>,
     },
+}
+
+type PendingRequests = std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<Result<Value>>>>;
+
+/// Remove the request on every exit, including cancellation while awaiting I/O.
+struct PendingRequest<'a> {
+    pending: &'a PendingRequests,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 /// Parse a `tools/list` result into tool infos.
@@ -218,6 +237,7 @@ impl McpClient {
             .env("WINDIR", std::env::var("WINDIR").unwrap_or_default())
             .env("TEMP", std::env::var("TEMP").unwrap_or_default());
         let child = child
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -233,6 +253,7 @@ impl McpClient {
             transport: McpTransport::Stdio {
                 stdin: Mutex::new(stdin),
                 pending: Arc::default(),
+                _child: child,
             },
             next_id: std::sync::atomic::AtomicU64::new(1),
         };
@@ -256,7 +277,11 @@ impl McpClient {
                 let Some(id) = msg.get("id").and_then(Value::as_u64) else {
                     continue;
                 };
-                let Some(tx) = pending.lock().await.remove(&id) else {
+                let Some(tx) = pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+                else {
                     continue;
                 };
                 if let Some(err) = msg.get("error") {
@@ -266,8 +291,8 @@ impl McpClient {
                 }
             }
             // Reader exited: fail any still-pending requests.
-            let p = pending.lock().await;
-            for tx in p.values() {
+            let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, tx) in p.drain() {
                 let _ = tx.send(Err(anyhow!("MCP server '{name_owned}' closed connection")));
             }
         });
@@ -366,9 +391,13 @@ impl McpClient {
         });
 
         match &self.transport {
-            McpTransport::Stdio { stdin, pending } => {
+            McpTransport::Stdio { stdin, pending, .. } => {
                 let (tx, mut rx) = mpsc::unbounded_channel();
-                pending.lock().await.insert(id, tx);
+                pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, tx);
+                let _guard = PendingRequest { pending, id };
 
                 let mut line = serde_json::to_string(&frame)?;
                 line.push('\n');

@@ -155,6 +155,7 @@ impl Tool for MemoryDeleteTool {
 
 /// Convenience: register all memory tools on a registry.
 pub fn register(registry: &mut crate::tools::ToolRegistry, memory_path: PathBuf) {
+    registry.protect_path(memory_path.clone());
     registry.register(Arc::new(RememberTool {
         memory_path: memory_path.clone(),
     }));

@@ -203,6 +203,8 @@ def select_policy(worlds, incumbent, candidates, **replay_kwargs):
     worlds = [validate_world(w) for w in worlds]
     if any(w.get('source') != worlds[0].get('source') for w in worlds):
         _invalid('world sources')
+    if any(w.get('source') == 'online-discovery' and 'base_url' not in w['compatibility'] for w in worlds):
+        _invalid('online endpoint provenance')
     if any(w['compatibility'] != worlds[0]['compatibility'] for w in worlds):
         _invalid('world compatibility')
     incumbent = validate_policy(incumbent)

@@ -545,21 +545,36 @@ mod tests {
     /// function the native `write_file` tool consults). Returns
     /// `None` — the test skips — if every candidate happens to be inside
     /// the roots, which would make the boundary un-testable here.
+    ///
+    /// SAFETY (2026-12-18 incident): the caller's teardown runs
+    /// `remove_dir_all` on the returned directory, so this helper must only
+    /// ever return a directory **it created itself**. The original candidate
+    /// list started with `$HOME` itself; a refused write never touches disk,
+    /// yet the teardown deleted the pre-existing target — so every
+    /// `cargo test` run wiped the developer's real home (observed: three
+    /// waves during a baseline battery, `~/.ssh`, `~/.cargo`, `~/.rustup`,
+    /// `~/.config`, `~/.cache`, `~/envs` lost; only partially, because the
+    /// walk errored early and the ignored Result swallowed it). Candidates
+    /// are now fresh pid-suffixed directories that cannot pre-exist, and
+    /// anything that already exists is skipped outright.
     fn pick_out_of_roots_target() -> Option<std::path::PathBuf> {
         // `home` itself is outside the roots (only `home/.sigil` is a root);
-        // `$HOME/sigil-review-b3-out` is a second, less intrusive candidate.
+        // a pid-suffixed sibling under `home` is the least intrusive fresh
+        // candidate; the cwd's parent gets the same treatment.
         let mut cands = Vec::new();
         if let Some(home) = dirs::home_dir() {
-            cands.push(home.clone());
-            cands.push(home.join("sigil-review-b3-out"));
+            cands.push(home.join(format!("sigil-review-b3-out-{}", std::process::id())));
         }
         if let Some(parent) = std::env::current_dir()
             .ok()
             .and_then(|c| c.parent().map(|p| p.to_path_buf()))
         {
-            cands.push(parent);
+            cands.push(parent.join(format!("sigil-review-b3-out-{}", std::process::id())));
         }
         for d in cands {
+            if d.exists() {
+                continue; // never return something we did not just create
+            }
             let probe = d.join(format!(".sigil-b3-oracle-{}", std::process::id()));
             match crate::safety::authorize_write(&probe) {
                 Ok(_) => continue, // inside a root — not a valid target

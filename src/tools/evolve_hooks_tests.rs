@@ -215,6 +215,7 @@ async fn self_evolution_loop_hook_goes_live_same_session() {
     let prompt_state = std::sync::Arc::new(std::sync::RwLock::new(crate::harness::PromptState {
         system_prompt: "base prompt".into(),
         skills: vec![],
+        experience: String::new(),
         fingerprint: None,
     }));
 

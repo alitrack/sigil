@@ -95,6 +95,13 @@ async fn main() -> Result<()> {
     let prompt_state = std::sync::Arc::new(std::sync::RwLock::new(harness::PromptState {
         system_prompt: harness.system_prompt.clone(),
         skills: harness.skills.clone(),
+        // Phase 82: bake the refinement-history index once here; it is
+        // refreshed by refresh_prompt_state / sync_prompt_state whenever
+        // the harness itself changes (prefix-cache discipline holds).
+        experience: crate::tools::evolve::experience_index_for(
+            harness.local_dir.as_deref(),
+            &harness.harness_dir,
+        ),
         fingerprint: None,
     }));
 

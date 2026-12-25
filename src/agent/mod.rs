@@ -157,7 +157,7 @@ impl AgentConfig {
     /// hooks, this one is lenient).
     pub fn system_prompt_for(&self, prompt: &str) -> String {
         let state = self.prompt_state.read().unwrap_or_else(|e| e.into_inner());
-        let base = if state.skills.is_empty() {
+        let mut base = if state.skills.is_empty() {
             state.system_prompt.clone()
         } else {
             // The full index is always shown when any skill exists —
@@ -176,6 +176,12 @@ impl AgentConfig {
             }
             p
         };
+        // Phase 82: the refinement-history index rides after the skills
+        // blocks, inside the cache-stable base — it only changes when
+        // the harness state reloads (same cadence as the skills).
+        if !state.experience.is_empty() {
+            base.push_str(&state.experience);
+        }
         if let Some(hooks) = &self.hooks {
             let skills: Vec<serde_json::Value> = state
                 .skills

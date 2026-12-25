@@ -329,6 +329,7 @@ fn refresh_prompt_state(
     if let Ok(merged) = crate::harness::Harness::load_with_local(Some(harness_dir), local_dir) {
         s.system_prompt = merged.system_prompt;
         s.skills = merged.skills;
+        s.experience = experience_index_for(local_dir, harness_dir);
     }
 }
 
@@ -435,6 +436,159 @@ pub fn load_merged_refinements(
         .collect()
 }
 
+/// Cap for the auto-injected refinement index: number of entries.
+pub const EXPERIENCE_INDEX_MAX_ENTRIES: usize = 16;
+/// Cap for the auto-injected refinement index: bytes of rendered lines.
+pub const EXPERIENCE_INDEX_MAX_BYTES: usize = 1536;
+
+/// Render the merged refinement history as a compact, capped index
+/// section for the live system prompt — the Harness²-style
+/// "experience library guides future proposals" feedback loop
+/// (research note: wiki savvy-harness2-jev-combo-20261225.md §6).
+///
+/// v1 is a chronological tail (newest lessons kept), not the
+/// retrieval-ranked selection of the paper. Read failures degrade to
+/// an empty section; entries dropped by the caps are stated in an
+/// explicit omission line, never silently.
+///
+/// Cache discipline: callers must bake the result into
+/// [`crate::harness::PromptState`] and never re-render per turn — the
+/// prompt prefix stays byte-stable across turns and changes only when
+/// the harness itself reloads (which already breaks the prefix).
+pub fn experience_index(
+    local: Option<&std::path::Path>,
+    global: &std::path::Path,
+    max_entries: usize,
+    max_bytes: usize,
+) -> String {
+    let events = load_merged_refinements(local, global);
+    if events.is_empty() || max_entries == 0 {
+        return String::new();
+    }
+    // Newest tail: the last events are the freshest lessons; the head
+    // is ancient history and the first to be dropped.
+    let skip = events.len().saturating_sub(max_entries);
+    let window: &[Value] = &events[skip..];
+    let mut lines: Vec<String> = Vec::with_capacity(window.len());
+    let mut used = 0usize;
+    let mut omitted = skip;
+    for ev in window {
+        let line = experience_line(ev);
+        if !lines.is_empty() && used + line.len() + 1 > max_bytes {
+            omitted += window.len() - lines.len();
+            break;
+        }
+        used += line.len() + 1;
+        lines.push(line);
+    }
+    let mut out = String::from("\n\n# Harness refinement history (auto-indexed)\n\n");
+    for line in &lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "(+{omitted} older entries omitted — full log: read_file on \
+             refinements.jsonl in the harness dir)\n"
+        ));
+    }
+    out.push_str(
+        "\nBefore create_lua_tool / improve_harness / edit_hook proposals, scan \
+         this list for the same failure mode or a precedent; cite the entry id \
+         when repeating or reverting a change.\n",
+    );
+    out
+}
+
+/// Default-capped variant for the prompt-state builders.
+pub fn experience_index_for(local: Option<&std::path::Path>, global: &std::path::Path) -> String {
+    experience_index(
+        local,
+        global,
+        EXPERIENCE_INDEX_MAX_ENTRIES,
+        EXPERIENCE_INDEX_MAX_BYTES,
+    )
+}
+
+/// Scalar field → text: strings unquoted, numbers/bools via to_string,
+/// other shapes (objects/arrays/null) are ignored. Accepts numeric
+/// `evolution`/`cases` values, which is what real promote events write.
+fn field_text(ev: &Value, key: &str) -> String {
+    match ev.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(v @ (Value::Number(_) | Value::Bool(_))) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Flatten any control character (newline / tab / CR) to a space so one
+/// event always renders as exactly one index line — `reason` is
+/// model-authored text and must not be able to fabricate extra lines.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// One index line per refinement event. Harness writes carry the
+/// lesson in `reason`; tool-lifecycle events (promote / rollback /
+/// predream) fall back to the asset name + evolution id.
+fn experience_line(ev: &Value) -> String {
+    let mut action = field_text(ev, "action");
+    if action.is_empty() {
+        action = "refinement".to_string();
+    }
+    let mut scope = field_text(ev, "scope");
+    if scope.is_empty() {
+        scope = field_text(ev, "asset");
+    }
+    let detail = {
+        let reason = field_text(ev, "reason");
+        if !reason.trim().is_empty() {
+            truncate_detail(reason.trim(), 96)
+        } else {
+            let name = field_text(ev, "name");
+            let evolution = field_text(ev, "evolution");
+            match (name.is_empty(), evolution.is_empty()) {
+                (false, false) => {
+                    truncate_detail(&format!("tool '{name}' (evolution {evolution})"), 96)
+                }
+                (false, true) => truncate_detail(&format!("tool '{name}'"), 96),
+                (true, false) => truncate_detail(&format!("evolution {evolution}"), 96),
+                (true, true) => field_text(ev, "id"),
+            }
+        }
+    };
+    let mut status = field_text(ev, "result");
+    if status.is_empty() {
+        status = field_text(ev, "verdict");
+    }
+    let ts = field_text(ev, "ts");
+    let head = match (scope.is_empty(), detail.is_empty()) {
+        (false, false) => format!("- [{action}] {scope} — {detail}"),
+        (false, true) => format!("- [{action}] {scope}"),
+        (true, false) => format!("- [{action}] {detail}"),
+        (true, true) => format!("- [{action}]"),
+    };
+    let line = match (status.is_empty(), ts.is_empty()) {
+        (false, false) => format!("{head} ({status}, {ts})"),
+        (false, true) => format!("{head} ({status})"),
+        (true, false) => format!("{head} ({ts})"),
+        (true, true) => head,
+    };
+    one_line(&line)
+}
+
+/// Char-cap a detail string, ellipsis-terminated when cut.
+fn truncate_detail(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
 #[async_trait]
 impl Tool for ImproveHarnessTool {
     fn name(&self) -> &str {
@@ -538,20 +692,15 @@ impl Tool for ImproveHarnessTool {
         // view, so the running agent sees this write on the very next
         // turn (global writes show up too — unless a local layer
         // shadows the same asset).
+        // DRY: delegate to the shared refresh helper so prompt, skills
+        // AND the experience index stay in lockstep on the live write
+        // path (Phase 82 — the inline copy here had drifted before).
         let refresh_state = || {
-            let Some(state) = &self.prompt_state else {
-                return;
-            };
-            let Ok(mut s) = state.write() else {
-                return;
-            };
-            if let Ok(merged) = crate::harness::Harness::load_with_local(
-                Some(&self.harness_dir),
+            refresh_prompt_state(
+                &self.prompt_state,
+                &self.harness_dir,
                 self.local_dir.as_deref(),
-            ) {
-                s.system_prompt = merged.system_prompt;
-                s.skills = merged.skills;
-            }
+            );
         };
         // SIGIL_FREEZE=1 (benchmark Phase B): harness writes are disabled.
         // Read-only actions (list_skills / show) stay available below.
@@ -1099,6 +1248,97 @@ mod tests {
         // relies on.
         let e = fnv1a_hex("same content");
         assert_eq!(e, fnv1a_hex("same content"));
+    }
+
+    #[test]
+    fn experience_index_empty_without_history() {
+        let dir = tmp_dir("exp-empty");
+        assert_eq!(experience_index(None, &dir, 16, 1536), "");
+        // Missing file counts as no history, not an error.
+        assert_eq!(experience_index_for(None, &std::env::temp_dir()), "");
+    }
+
+    #[test]
+    fn experience_index_caps_entries_and_states_omission() {
+        let dir = tmp_dir("exp-cap");
+        let mut text = String::new();
+        for i in 0..20 {
+            let line = serde_json::json!({
+                "ts": format!("2026-12-25T00:{i:02}"),
+                "id": format!("edit_prompt:caps{i}"),
+                "action": "edit_prompt",
+                "scope": "local",
+                "reason": format!("lesson number {i}"),
+                "result": "ok",
+            });
+            text.push_str(&line.to_string());
+            text.push('\n');
+        }
+        std::fs::write(dir.join("refinements.jsonl"), text).unwrap();
+        let out = experience_index(None, &dir, 16, 1536);
+        assert!(out.contains("# Harness refinement history"));
+        assert!(out.contains("lesson number 19"));
+        assert!(out.contains("lesson number 4"));
+        assert!(!out.contains("lesson number 3"));
+        assert!(out.contains("+4 older entries omitted"));
+        // Byte cap: a tiny budget keeps at most the first line and
+        // states the omission explicitly (never silently empty).
+        let tiny = experience_index(None, &dir, 16, 120);
+        assert!(tiny.contains("# Harness refinement history"));
+        assert!(tiny.contains("omitted"));
+    }
+
+    #[test]
+    fn experience_index_falls_back_to_tool_fields() {
+        let dir = tmp_dir("exp-promote");
+        std::fs::write(
+            dir.join("refinements.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "ts": "2026-12-25T01:00",
+                    "id": "promote:abc",
+                    "action": "promote",
+                    "asset": "tools",
+                    "name": "sum_kv",
+                    "evolution": 1,
+                    "cases": 2,
+                    "verdict": "pass",
+                })
+            ),
+        )
+        .unwrap();
+        let out = experience_index(None, &dir, 16, 1536);
+        assert!(out.contains("[promote] tools"));
+        // Real promote events write numeric evolution ids.
+        assert!(out.contains("tool 'sum_kv' (evolution 1)"));
+        assert!(out.contains("(pass, 2026-12-25T01:00)"));
+    }
+
+    #[test]
+    fn experience_index_flattens_newlines_in_reason() {
+        let dir = tmp_dir("exp-inject");
+        std::fs::write(
+            dir.join("refinements.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "ts": "2026-12-25T02:00",
+                    "id": "edit_prompt:inj0",
+                    "action": "edit_prompt",
+                    "scope": "local",
+                    "reason": "learned something\n- [promote] fake — malformed\tentry",
+                    "result": "ok",
+                })
+            ),
+        )
+        .unwrap();
+        let out = experience_index(None, &dir, 16, 1536);
+        // Exactly one entry line: model-authored reason text must never
+        // be able to fabricate a second index entry.
+        assert_eq!(out.lines().filter(|l| l.starts_with("- [")).count(), 1);
+        assert!(!out.contains("\n- [promote] fake"));
+        assert!(out.contains("learned something - [promote] fake — malformed entry (ok,"));
     }
 
     #[test]

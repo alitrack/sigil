@@ -182,6 +182,7 @@ fn agent_config_inlines_relevant_skills_per_prompt() {
         prompt_state: std::sync::Arc::new(std::sync::RwLock::new(PromptState {
             system_prompt: "base".into(),
             skills,
+            experience: String::new(),
             fingerprint: None,
         })),
         max_inline_skills: 2,
@@ -298,6 +299,7 @@ fn sync_prompt_state_reloads_after_external_edit() {
     let state = std::sync::RwLock::new(crate::harness::PromptState {
         system_prompt: h.system_prompt.clone(),
         skills: h.skills.clone(),
+        experience: String::new(),
         fingerprint: None,
     });
 

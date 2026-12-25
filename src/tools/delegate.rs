@@ -1327,6 +1327,7 @@ mod tests {
                     crate::harness::PromptState {
                         system_prompt: "sys".into(),
                         skills: vec![],
+                        experience: String::new(),
                         fingerprint: None,
                     },
                 )),
@@ -1734,6 +1735,7 @@ mod tests {
                     crate::harness::PromptState {
                         system_prompt: "sys".into(),
                         skills: vec![],
+                        experience: String::new(),
                         fingerprint: None,
                     },
                 )),
@@ -1846,6 +1848,7 @@ mod tests {
                     crate::harness::PromptState {
                         system_prompt: "sys".into(),
                         skills: vec![],
+                        experience: String::new(),
                         fingerprint: None,
                     },
                 )),
@@ -1973,6 +1976,7 @@ mod tests {
                     crate::harness::PromptState {
                         system_prompt: "sys".into(),
                         skills: vec![],
+                        experience: String::new(),
                         fingerprint: None,
                     },
                 )),
@@ -2068,6 +2072,7 @@ mod tests {
                     crate::harness::PromptState {
                         system_prompt: "sys".into(),
                         skills: vec![],
+                        experience: String::new(),
                         fingerprint: None,
                     },
                 )),
@@ -2277,6 +2282,7 @@ mod tests {
                     crate::harness::PromptState {
                         system_prompt: "sys".into(),
                         skills: vec![],
+                        experience: String::new(),
                         fingerprint: None,
                     },
                 )),
@@ -2416,6 +2422,7 @@ mod tests {
                         crate::harness::PromptState {
                             system_prompt: "sys".into(),
                             skills: vec![],
+                            experience: String::new(),
                             fingerprint: None,
                         },
                     )),
@@ -2462,6 +2469,7 @@ mod tests {
                 crate::harness::PromptState {
                     system_prompt: "base prompt".into(),
                     skills: vec![],
+                    experience: String::new(),
                     fingerprint: None,
                 },
             )),

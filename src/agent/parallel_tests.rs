@@ -608,6 +608,7 @@ pub(crate) fn test_config() -> AgentConfig {
         prompt_state: std::sync::Arc::new(std::sync::RwLock::new(crate::harness::PromptState {
             system_prompt: "base".into(),
             skills: vec![],
+            experience: String::new(),
             fingerprint: None,
         })),
         max_inline_skills: 0,
@@ -620,6 +621,32 @@ pub(crate) fn test_config() -> AgentConfig {
         hooks: None,
         session_sink: None,
     }
+}
+
+#[test]
+fn system_prompt_for_appends_experience_index() {
+    let config = test_config();
+    // No history → no section at all.
+    assert!(
+        !config
+            .system_prompt_for("hello")
+            .contains("refinement history")
+    );
+
+    let mut s = config.prompt_state.write().unwrap();
+    s.experience = "\n\n# Harness refinement history (auto-indexed)\n\n\
+                    - [edit_prompt] global — lesson text (ok, 2026-12-25)\n"
+        .into();
+    drop(s);
+
+    let out = config.system_prompt_for("hello");
+    assert!(out.starts_with("base"), "prefix stays byte-stable");
+    assert!(out.contains("# Harness refinement history"));
+    assert!(out.contains("[edit_prompt] global — lesson text"));
+    // Cross-turn byte stability: with no skills the base is
+    // prompt-independent, so two different user prompts render
+    // byte-identical system prompts (Phase 65 cache discipline).
+    assert_eq!(out, config.system_prompt_for("a different prompt"));
 }
 
 #[tokio::test]
@@ -639,6 +666,7 @@ async fn reactive_compaction_retries_after_context_error() {
         prompt_state: std::sync::Arc::new(std::sync::RwLock::new(crate::harness::PromptState {
             system_prompt: "base".into(),
             skills: vec![],
+            experience: String::new(),
             fingerprint: None,
         })),
         max_inline_skills: 0,
@@ -742,6 +770,7 @@ async fn planning_interval_injects_checkpoints() {
         prompt_state: std::sync::Arc::new(std::sync::RwLock::new(crate::harness::PromptState {
             system_prompt: "base".into(),
             skills: vec![],
+            experience: String::new(),
             fingerprint: None,
         })),
         max_inline_skills: 0,

@@ -653,6 +653,7 @@ async fn edit_prompt_updates_live_prompt_state() {
     let state = std::sync::Arc::new(std::sync::RwLock::new(crate::harness::PromptState {
         system_prompt: "old prompt".into(),
         skills: vec![],
+        experience: String::new(),
         fingerprint: None,
     }));
     let tool = ImproveHarnessTool {
@@ -1001,6 +1002,7 @@ async fn scope_local_add_skill_and_refresh_state_merge() {
     let state = std::sync::Arc::new(std::sync::RwLock::new(crate::harness::PromptState {
         system_prompt: "GLOBAL PROMPT".into(),
         skills: crate::harness::load_skills(&harness.join("skills")),
+        experience: String::new(),
         fingerprint: None,
     }));
     let tool = ImproveHarnessTool {

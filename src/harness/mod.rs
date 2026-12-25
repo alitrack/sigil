@@ -62,6 +62,13 @@ pub struct Harness {
 pub struct PromptState {
     pub system_prompt: String,
     pub skills: Vec<Skill>,
+    /// Pre-rendered refinement-history index (Phase 82; see
+    /// `tools::evolve::experience_index`). Baked at load / refresh
+    /// time and never re-rendered per turn, so the prompt prefix
+    /// stays byte-stable across turns; it changes only when the
+    /// harness reloads, which already breaks the prefix. Empty when
+    /// there is no refinement history.
+    pub experience: String,
     /// Fingerprint of the harness dir at last load; `None` = never
     /// synced. Cross-instance sync compares this against the current
     /// disk state and reloads when another process edited the files.
@@ -384,6 +391,10 @@ pub fn harness_fingerprint(dir: &Path) -> u64 {
             bump(&mut h, &dir.join("skills").join(n));
         }
     }
+    // Phase 82: the refinement history is part of the prompt state —
+    // refinements.jsonl edits by other processes (predream approve,
+    // another session) must also trigger the cross-instance reload.
+    bump(&mut h, &dir.join("refinements.jsonl"));
     h.finish()
 }
 
@@ -405,6 +416,7 @@ pub fn sync_prompt_state(
     if let Ok(mut s) = state.write() {
         s.system_prompt = harness.system_prompt;
         s.skills = harness.skills;
+        s.experience = crate::tools::evolve::experience_index_for(None, dir);
         s.fingerprint = Some(fp);
     }
     Ok(true)

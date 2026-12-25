@@ -13,6 +13,38 @@ bash timeout, MCP Windows env passthrough fix, and the subtraction round
 plan DSL frozen behind a non-default feature). 376 tests.
 
 
+### Phase 82 — 2026-12-25 (experience index: refinement history now feeds back into proposals)
+
+Closes the loop the 2026-12-25 Harness² comparison flagged as sigil's
+missing "harnessing-level" layer (wiki savvy-harness2-jev-combo-20261225.md
+§6; paper ablation: w/o library −3.1 points on WorkBuddy-Bench): the
+refinement audit log existed since P73 but never flowed back into the
+context that generates new proposals.
+
+- `src/tools/evolve.rs`: `experience_index` renders the merged
+  (local+global) refinement history as a compact index section —
+  `reason` lines for harness writes, tool-name/evolution fallbacks for
+  promote/rollback/predream events; capped at 16 entries / 1536 bytes
+  with an explicit "(+N older entries omitted)" marker (caps are never
+  silent); empty section when there is no history.
+- `PromptState.experience`: the index is pre-rendered at load / refresh
+  time only — never per turn — so the Phase-65 prefix-cache discipline
+  holds; it changes exactly when the harness itself changes.
+- Injection point: `system_prompt_for` appends it after the skills
+  sections; `harness_fingerprint` now also covers refinements.jsonl so
+  cross-process edits (predream approve, another session) trigger the
+  sync reload. The `run()` inline refresh closure now delegates to the
+  shared `refresh_prompt_state` (the fourth refresh path — caught in
+  review, it had drifted from the shared helper).
+- Honest boundary: v1 is a chronological tail, not the retrieval-ranked
+  EXPERIENCE.md selection of the paper; keyword-conditioned selection
+  and lesson dedup/retirement are future work. Tests: renderer caps +
+  fallbacks + prompt injection + cross-turn byte stability.
+- Review round 2 (pi): rendered lines are flattened (control chars →
+  space) so model-authored `reason` text cannot fabricate index entries;
+  scalar fields accept numeric `evolution`/`cases` (what real promote
+  events write); `max_entries=0` returns an empty section.
+
 ### Phase 81 — 2026-12-03 (pre-dream lane: nightly trajectory → synthesized candidates → human review)
 
 Truffle¹-inspired offline evolution lane (research note #2026120302):
